@@ -2681,6 +2681,108 @@ class LocalAICLI:
         self.save_session()
         return new_id
 
+    def new_session(self) -> None:
+        """Start a fresh, clean chat session."""
+        self.save_session()
+        self.chat_items.clear()
+        self.messages.clear()
+        self.scroll_offset = 0
+        self.session_id = datetime.now().strftime("session-%Y%m%d-%H%M%S")
+        self.session_name = "default"
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        if hasattr(self, "checkpoints"):
+            self.checkpoints.clear()
+
+    def load_session_data(self, f: Path, data: dict) -> None:
+        """Load session state from parsed JSON data."""
+        self.save_session()
+        self.session_id = data.get("id", f.stem)
+        self.session_name = data.get("name", "default")
+        self.messages = list(data.get("messages", []))
+        self.prompt_tokens = data.get("prompt_tokens", 0)
+        self.completion_tokens = data.get("completion_tokens", 0)
+        self.chat_items.clear()
+        self.scroll_offset = 0
+        for m in self.messages:
+            role = m.get("role")
+            content = (m.get("content") or "").strip()
+            if role == "user" and content:
+                if self.chat_items:
+                    self.chat_items.append(Rule(style="dim"))
+                self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
+            elif role == "assistant" and content:
+                self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
+                self.chat_items.append(Markdown(content))
+        saved_model = data.get("model", "")
+        if saved_model:
+            if ":" in saved_model:
+                parts = saved_model.split(":", 1)
+                self.config.provider = parts[0]
+                self.config.model = parts[1]
+            else:
+                self.config.model = saved_model
+
+    def select_session_menu(self, header_fn=None, centered: bool = True, title: str = "Select Chat Session:") -> bool:
+        """
+        Interactive session picker CLI UI.
+        Presents '+ New Session' at the top of the list, followed by existing saved sessions.
+        """
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        files = sorted(
+            SESSIONS_DIR.glob("*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+
+        entries = []
+        for f in files[:40]:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                s_title = (data.get("title") or data.get("name") or f.stem).strip().replace("\n", " ")
+                if len(s_title) > 36:
+                    s_title = s_title[:33] + "..."
+                updated = data.get("updated", "")
+                if not updated:
+                    updated = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                msgs = data.get("messages", [])
+                user_msgs = [m for m in msgs if m.get("role") == "user"]
+                turns = len(user_msgs) or len(msgs)
+                model_str = data.get("model", "")
+                mod_tag = f" [{model_str.split(':')[-1]}]" if model_str else ""
+                label = f"{s_title:<36} | {updated}{mod_tag} ({turns} turns)"
+                entries.append((f, data, label))
+            except Exception:
+                entries.append((f, {}, f.stem))
+
+        options = ["+ New Session"] + [label for _, _, label in entries]
+
+        h_fn = header_fn or self.render_startup_banner
+        idx = self.select_menu(
+            title,
+            options,
+            header_fn=h_fn,
+            centered=centered,
+        )
+
+        if idx < 0:
+            if not self.session_id:
+                self.new_session()
+            return False
+
+        if idx == 0:
+            self.new_session()
+            return True
+        else:
+            f, data, _ = entries[idx - 1]
+            if not data:
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            self.load_session_data(f, data)
+            return True
+
     def _notify_turn_finished(self, elapsed_sec: float, summary: str) -> None:
         if not self.config.notify_long_turns:
             return
@@ -3080,6 +3182,7 @@ class LocalAICLI:
             elif key == "ENTER":
                 chosen = rows[idx]
                 if chosen["kind"] == "resume":
+                    self.select_session_menu(header_fn=self.render_startup_banner, centered=True)
                     return
                 if chosen["kind"] == "profile":
                     pf = chosen["profile"]
@@ -3088,6 +3191,7 @@ class LocalAICLI:
                     self.config.model = pf.get("model", self.config.model)
                     self.config.api_key = pf.get("api_key", "")
                     self.config.save()
+                    self.select_session_menu(header_fn=self.render_startup_banner, centered=True)
                     return
 
                 pr = chosen["preset"]
@@ -3120,6 +3224,9 @@ class LocalAICLI:
                     self.console.print(f"[{self.colors['ok']}]✓ {status_msg}[/]")
                 else:
                     self.console.print(f"[{self.colors['warn']}]! Probe note: {status_msg} (you can still enter a model manually)[/]")
+
+                # Before selecting a model, select a chat session first
+                self.select_session_menu(header_fn=self.render_startup_banner, centered=True)
 
                 if discovered:
                     pick_opts = [f"{m}" for m in discovered[:20]] + ["+ Enter custom model name..."]
@@ -3707,6 +3814,8 @@ class LocalAICLI:
                 entries.append((f"gemini:{gm}", f"[gemini] {gm}{cur}"))
 
         options = [lbl for _, lbl in entries] + ["+ Enter custom provider:model (e.g. ollama:qwen3:8b or gemini:gemini-2.5-pro)..."]
+        # Before selecting a model, select a chat session first
+        self.select_session_menu(header_fn=self.render_header, centered=True)
         idx = self.select_menu(
             f"Select Active Model (current: {self.config.provider}:{self.config.model}):",
             options,
@@ -3740,44 +3849,7 @@ class LocalAICLI:
             self.config.save()
 
     def browse_sessions(self) -> None:
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        files = sorted(SESSIONS_DIR.glob("*.json"), reverse=True)
-        if not files:
-            self.chat_items.append("[dim]No saved sessions found yet.[/]")
-            return
-        entries = []
-        for f in files[:25]:
-            try:
-                data = json.loads(f.read_text())
-                entries.append((f, f"{data.get('updated', '')} | {data.get('title', f.stem)}"))
-            except Exception:
-                pass
-        if not entries:
-            return
-        idx = self.select_menu(
-            "Resume Saved Session:",
-            [label for _, label in entries],
-            header_fn=self.render_header,
-        )
-        if idx < 0:
-            return
-        chosen = json.loads(entries[idx][0].read_text())
-        self.session_id = chosen.get("id", entries[idx][0].stem)
-        self.messages = chosen.get("messages", [])
-        self.prompt_tokens = chosen.get("prompt_tokens", 0)
-        self.completion_tokens = chosen.get("completion_tokens", 0)
-        self.chat_items.clear()
-        self.scroll_offset = 0
-        for m in self.messages:
-            role = m.get("role")
-            content = (m.get("content") or "").strip()
-            if role == "user" and content:
-                if self.chat_items:
-                    self.chat_items.append(Rule(style="dim"))
-                self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
-            elif role == "assistant" and content:
-                self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
-                self.chat_items.append(Markdown(content))
+        self.select_session_menu(header_fn=self.render_header, centered=True, title="Resume Saved Session (/sessions):")
 
     def init_agents_md(self) -> None:
         target = Path.cwd() / "AGENTS.md"
@@ -8610,24 +8682,12 @@ class LocalAICLI:
         )
         if target_file is None or not target_file.is_file():
             return False
-        chosen = json.loads(target_file.read_text())
-        self.session_id = chosen.get("id", target_file.stem)
-        self.messages = chosen.get("messages", [])
-        self.prompt_tokens = chosen.get("prompt_tokens", 0)
-        self.completion_tokens = chosen.get("completion_tokens", 0)
-        self.chat_items.clear()
-        self.scroll_offset = 0
-        for m in self.messages:
-            role = m.get("role")
-            content = (m.get("content") or "").strip()
-            if role == "user" and content:
-                if self.chat_items:
-                    self.chat_items.append(Rule(style="dim"))
-                self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
-            elif role == "assistant" and content:
-                self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
-                self.chat_items.append(Markdown(content))
-        return True
+        try:
+            chosen = json.loads(target_file.read_text(encoding="utf-8"))
+            self.load_session_data(target_file, chosen)
+            return True
+        except Exception:
+            return False
 
     async def run_headless(self, prompt_text: str) -> int:
         prev_stream = self.config.stream

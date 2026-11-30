@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.1"
+__version__ = "1.0.0"
 
 import argparse
 import atexit
@@ -651,6 +651,7 @@ class WorkflowDef:
 
 @dataclass
 class Config:
+    thinking_level: str = "medium"
     provider: str = "ollama"
     base_url: str = "http://localhost:11434/v1"
     api_key: str = ""
@@ -2473,6 +2474,50 @@ def get_system_hardware_info() -> Dict[str, Any]:
     info["gpus"] = gpu_list
     return info
 
+
+THINKING_LEVELS = ("off", "low", "medium", "high")
+THINKING_BUDGETS = {
+    "off": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 16384,
+}
+
+
+def apply_thinking_payload(provider: str, model: str, level: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    lvl = (level or "medium").strip().lower()
+    if lvl not in THINKING_LEVELS:
+        lvl = "medium"
+    prov = (provider or "").strip().lower()
+    m_low = (model or "").strip().lower()
+
+    if prov == "ollama":
+        opts = payload.setdefault("options", {})
+        if lvl == "off":
+            payload["think"] = False
+        else:
+            payload["think"] = True if lvl in ("medium", "high") else False
+            if any(k in m_low for k in ("r1", "qwq", "qwen3", "gpt-oss", "thinking")):
+                payload["think"] = True
+            base_predict = int(opts.get("num_predict", payload.get("max_tokens", 2048)) or 2048)
+            mult = {"low": 1.0, "medium": 1.5, "high": 2.5}[lvl]
+            opts["num_predict"] = max(base_predict, int(2048 * mult))
+    elif prov == "anthropic":
+        if lvl == "off":
+            payload.pop("thinking", None)
+        else:
+            budget = THINKING_BUDGETS[lvl]
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if int(payload.get("max_tokens", 4096)) <= budget:
+                payload["max_tokens"] = budget + 4096
+    else:
+        if lvl == "off":
+            payload.pop("reasoning_effort", None)
+        else:
+            payload["reasoning_effort"] = lvl
+    return payload
+
+
 class LocalAICLI:
     def __init__(self) -> None:
         seed_defaults()
@@ -3586,6 +3631,7 @@ class LocalAICLI:
             ("/git", "Show git branch, status, and recent commits"),
             ("/commit", "Generate AI commit message and commit changes"),
             ("/map", "Show compact repository structure & symbol map"),
+            ("/thinking", "Set reasoning depth (off, low, medium, high)"),
             ("/copy", "Copy last assistant response to clipboard"),
             ("/artifacts", "Review generated Markdown artifacts (plans/reviews)"),
             ("/rewind", "Rewind file edits to a saved checkpoint"),
@@ -4280,6 +4326,26 @@ class LocalAICLI:
             return True
         if cmd == "/map":
             self.show_repo_map()
+            return True
+        if cmd in ("/thinking", "/think"):
+            arg = text[len(cmd):].strip().lower()
+            if arg in THINKING_LEVELS:
+                self.config.thinking_level = arg
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Thinking level set to: [bold]{arg.upper()}[/][/]")
+                return True
+            opts = [
+                f"1. off     — Disable reasoning/thinking tokens {'(current)' if self.config.thinking_level == 'off' else ''}",
+                f"2. low     — Fast, lightweight reasoning {'(current)' if self.config.thinking_level == 'low' else ''}",
+                f"3. medium  — Balanced step-by-step reasoning {'(current)' if self.config.thinking_level == 'medium' else ''}",
+                f"4. high    — Deep multi-step verification & edge-case analysis {'(current)' if self.config.thinking_level == 'high' else ''}",
+            ]
+            pick = self.select_menu("Select Thinking Level (/thinking):", opts, header_fn=self.render_header)
+            if 0 <= pick < len(THINKING_LEVELS):
+                chosen_t = THINKING_LEVELS[pick]
+                self.config.thinking_level = chosen_t
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Thinking level set to: [bold]{chosen_t.upper()}[/][/]")
             return True
         if cmd == "/copy":
             arg = text[len(cmd):].strip().lower()
@@ -5420,6 +5486,13 @@ class LocalAICLI:
                 f"{catalog_lines}\n"
                 "- Call `get_documentation(topic=...)` for Thule specs: agents, themes, workflows, plugins, hooks, commands, skills, configuration."
             )
+        t_lvl = (getattr(self.config, "thinking_level", "medium") or "medium").lower()
+        if t_lvl == "off":
+            parts.append("\nReasoning depth: OFF — respond directly and concisely without internal deliberation.")
+        elif t_lvl == "low":
+            parts.append("\nReasoning depth: LOW — perform brief verification only before answering.")
+        elif t_lvl == "high":
+            parts.append("\nReasoning depth: HIGH — think thoroughly step-by-step, verify edge cases, and validate invariants before acting.")
         return "\n".join(parts)
 
     def resolve_mentions(self, text: str) -> tuple[str, List[str], List[Dict[str, Any]]]:
@@ -6519,6 +6592,7 @@ class LocalAICLI:
                     }
                     if provider == "ollama":
                         payload["options"] = {"num_ctx": self.config.num_ctx}
+                    apply_thinking_payload(provider, model_name, self.config.thinking_level, payload)
 
                     try:
                         if self.config.stream:
@@ -8299,6 +8373,7 @@ class LocalAICLI:
                 {"key": "stream", "label": "Stream Responses", "val": "ON" if self.config.stream else "OFF", "default": "ON", "desc": "Stream tokens live to the terminal viewport as they are generated."},
                 {"key": "auto_approve", "label": "Auto-Approve File Edits", "val": "ON" if self.config.auto_approve else "OFF", "default": "OFF", "desc": "Skip confirmation prompts for edit_file/write_file (shell commands always prompt)."},
                 {"key": "auto_commit", "label": "Git Auto-Commit Edits", "val": "ON" if self.config.auto_commit else "OFF", "default": "OFF", "desc": "Automatically create a local git commit after each approved file edit."},
+                {"key": "thinking_level", "label": "Thinking Level", "val": self.config.thinking_level.upper(), "default": "MEDIUM", "desc": "Reasoning depth sent to Ollama/OpenAI/Anthropic (OFF, LOW, MEDIUM, HIGH)."},
                 {"key": "auto_docs_skills", "label": "AI Docs & Skills Lookup", "val": "ON" if self.config.auto_docs_skills else "OFF", "default": "ON", "desc": "Allow the AI to check back at documentation and Skills/ on demand during tasks."},
                 {"key": "permission_mode", "label": "Permission Mode", "val": self.config.permission_mode.upper(), "default": "ASK", "desc": "Tool approval policy: ASK (prompt), AUTO-EDIT (auto file edits), or YOLO (auto all)."},
                 {"key": "notify_long_turns", "label": "Long-Turn Notifications", "val": "ON" if self.config.notify_long_turns else "OFF", "default": "OFF", "desc": "Manually enable terminal bell & desktop notifications when a turn exceeds the threshold."},
@@ -8392,6 +8467,9 @@ class LocalAICLI:
                     self.config.auto_approve = not self.config.auto_approve
                 elif k == "auto_commit":
                     self.config.auto_commit = not self.config.auto_commit
+                elif k == "thinking_level":
+                    cur_i = THINKING_LEVELS.index(self.config.thinking_level) if self.config.thinking_level in THINKING_LEVELS else 2
+                    self.config.thinking_level = THINKING_LEVELS[(cur_i + 1) % len(THINKING_LEVELS)]
                 elif k == "auto_docs_skills":
                     self.config.auto_docs_skills = not self.config.auto_docs_skills
                 elif k == "permission_mode":
@@ -8707,6 +8785,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             cli.config.active_mode = "workflow"
             cli.config.active_name = args.workflow
+    if getattr(args, "thinking", None):
+        cfg.thinking_level = args.thinking
     if args.mode:
         cli.config.execution_mode = args.mode
     if args.auto_approve:

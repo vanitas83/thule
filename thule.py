@@ -76,11 +76,71 @@ if os.name != "nt":
 
 
 def _consume_terminal_resized() -> bool:
-    global _TERMINAL_RESIZED
+    global _TERMINAL_RESIZED, _LAST_WIN_SIZE
+    if os.name == "nt":
+        try:
+            curr_sz = shutil.get_terminal_size(fallback=(80, 24))
+            if "_LAST_WIN_SIZE" not in globals() or _LAST_WIN_SIZE is None:
+                globals()["_LAST_WIN_SIZE"] = curr_sz
+            elif curr_sz != globals()["_LAST_WIN_SIZE"]:
+                globals()["_LAST_WIN_SIZE"] = curr_sz
+                return True
+        except Exception:
+            pass
+        return False
     if _TERMINAL_RESIZED:
         _TERMINAL_RESIZED = False
         return True
     return False
+
+
+def _enable_vt_mode_windows() -> None:
+    """Enable Virtual Terminal Processing on Windows console for ANSI escape sequences."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        hOut = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if hOut and hOut != -1:
+            mode = ctypes.c_ulong()
+            if kernel32.GetConsoleMode(hOut, ctypes.byref(mode)):
+                # 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING, 0x0008 = DISABLE_NEWLINE_AUTO_RETURN
+                kernel32.SetConsoleMode(hOut, mode.value | 0x0004 | 0x0008)
+        hIn = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        if hIn and hIn != -1:
+            in_mode = ctypes.c_ulong()
+            if kernel32.GetConsoleMode(hIn, ctypes.byref(in_mode)):
+                # 0x0200 = ENABLE_VIRTUAL_TERMINAL_INPUT
+                kernel32.SetConsoleMode(hIn, in_mode.value | 0x0200)
+    except Exception:
+        pass
+
+
+def read_clipboard() -> str:
+    """Read text from system clipboard across Linux, Windows, and macOS."""
+    if os.name == "nt":
+        try:
+            ps = "Get-Clipboard"
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                return res.stdout.rstrip("\r\n")
+        except Exception:
+            pass
+        return ""
+    for clip_cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"], ["pbpaste"]):
+        if shutil.which(clip_cmd[0]):
+            try:
+                res = subprocess.run(clip_cmd, capture_output=True, text=True, timeout=0.8)
+                if res.returncode == 0:
+                    return res.stdout
+            except Exception:
+                continue
+    return ""
+
+
+if os.name == "nt":
+    _enable_vt_mode_windows()
 
 
 def _restore_terminal_state() -> None:
@@ -168,7 +228,131 @@ def _try_paste_clipboard_image() -> Optional[str]:
     return None
 
 
+def _read_key_windows(timeout: Optional[float] = None) -> str:
+    global _READ_KEY_PUSHBACK
+    start_time = time.monotonic()
+
+    if _READ_KEY_PUSHBACK:
+        ch = chr(_READ_KEY_PUSHBACK.pop(0))
+        return ch
+
+    if timeout is not None:
+        while not msvcrt.kbhit():
+            if time.monotonic() - start_time >= timeout:
+                return "RESIZE" if _consume_terminal_resized() else ""
+            time.sleep(0.01)
+    else:
+        while not msvcrt.kbhit():
+            if _consume_terminal_resized():
+                return "RESIZE"
+            time.sleep(0.02)
+
+    ch = msvcrt.getwch()
+
+    # 1. Extended keys via \x00 or \xe0 (Standard cmd / PowerShell)
+    if ch in ("\x00", "\xe0"):
+        ch2 = msvcrt.getwch()
+        ext_map = {
+            "H": "UP",
+            "P": "DOWN",
+            "K": "LEFT",
+            "M": "RIGHT",
+            "G": "HOME",
+            "O": "END",
+            "I": "PGUP",
+            "Q": "PGDN",
+            "S": "DEL",
+            "\x0f": "SHIFT_TAB",
+            "\x94": "TAB",
+            "t": "LEFT",
+            "u": "RIGHT",
+            "w": "HOME",
+        }
+        return ext_map.get(ch2, "")
+
+    # 2. Escape sequences (Windows Terminal / ANSI Mode)
+    if ch == "\x1b":
+        seq = "\x1b"
+        time.sleep(0.01)
+        while msvcrt.kbhit():
+            seq += msvcrt.getwch()
+            if len(seq) > 20:
+                break
+
+        if len(seq) == 1:
+            return "ESC"
+
+        seq_map = {
+            "\x1b[A": "UP",
+            "\x1b[B": "DOWN",
+            "\x1b[D": "LEFT",
+            "\x1b[C": "RIGHT",
+            "\x1bOA": "UP",
+            "\x1bOB": "DOWN",
+            "\x1bOD": "LEFT",
+            "\x1bOC": "RIGHT",
+            "\x1b[H": "HOME",
+            "\x1b[F": "END",
+            "\x1bOH": "HOME",
+            "\x1bOF": "END",
+            "\x1b[1~": "HOME",
+            "\x1b[4~": "END",
+            "\x1b[3~": "DEL",
+            "\x1b[5~": "PGUP",
+            "\x1b[6~": "PGDN",
+            "\x1b[Z": "SHIFT_TAB",
+            "\x1b\r": "SHIFT_ENTER",
+            "\x1b\n": "SHIFT_ENTER",
+            "\x1b[13;2u": "SHIFT_ENTER",
+            "\x1b[27;2;13~": "SHIFT_ENTER",
+            "\x1b[13;2~": "SHIFT_ENTER",
+            "\x1b[13;5u": "SHIFT_ENTER",
+        }
+        if seq in seq_map:
+            return seq_map[seq]
+        return ""
+
+    # 3. Standard control keys
+    if ch in ("\r", "\n"):
+        return "ENTER"
+    if ch in ("\x08", "\x7f"):
+        return "BACKSPACE"
+    if ch == "\t":
+        return "TAB"
+    if ch == "\x03":
+        raise KeyboardInterrupt
+
+    ctrl_map = {
+        "\x01": "CTRL_A",
+        "\x02": "PGUP",
+        "\x05": "CTRL_E",
+        "\x06": "PGDN",
+        "\x07": "CTRL_G",
+        "\x0b": "CTRL_K",
+        "\x0f": "CTRL_O",
+        "\x10": "CTRL_P",
+        "\x12": "CTRL_R",
+        "\x15": "CTRL_U",
+        "\x16": "CTRL_V",
+        "\x17": "CTRL_W",
+        "\x18": "CTRL_X",
+        "\x19": "CTRL_Y",
+    }
+    if ch in ctrl_map:
+        if ch == "\x16":
+            pasted = read_clipboard()
+            if pasted:
+                return f"PASTE:{pasted}"
+            return "CTRL_V"
+        return ctrl_map[ch]
+
+    return ch
+
+
 def read_key(timeout: Optional[float] = None) -> str:
+    if os.name == "nt":
+        return _read_key_windows(timeout)
+
     global _READ_KEY_PUSHBACK
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
@@ -8710,6 +8894,8 @@ class LocalAICLI:
     def start(self, skip_setup: bool = False) -> None:
         global _TUI_ACTIVE
         _TUI_ACTIVE = True
+        if os.name == "nt":
+            _enable_vt_mode_windows()
         sys.stdout.write("\033[?1049h\033[?2004h\033[?1000h\033[?1006h\033[?25l\033[1;1H")
         sys.stdout.flush()
         try:

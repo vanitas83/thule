@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 import argparse
 import atexit
@@ -44,9 +44,11 @@ CHANGELOG: List[Dict[str, Any]] = [
     {
         "version": "1.0.0",
         "date": "2026-12-04",
-        "title": "Model Switcher Fix & Built-in Changelog",
+        "title": "Model Switcher Fix, Session UI Redesign, Windows Fix & Changelog",
         "changes": [
             ("Fixed", "Selecting a model from /models no longer opens the session select screen."),
+            ("Fixed", "Windows Ctrl+C / KeyboardInterrupt tracebacks in launch.py and .thule_runner.py by clearing ENABLE_PROCESSED_INPUT during TUI execution and restoring console mode cleanly on exit."),
+            ("Added", "Redesigned Session Select screen with a rounded Rich table, relative timestamps, active-session badge, live preview panel, `/` search filter, `[n]` new session, and `[d]` delete."),
             ("Added", "Built-in Changelog viewer accessible via /changelog, --changelog, Command Palette, /docs changelog, and [c] on the startup screen."),
         ],
     },
@@ -147,25 +149,78 @@ def _consume_terminal_resized() -> bool:
     return False
 
 
+_INITIAL_WIN_OUT_MODE: Optional[int] = None
+_INITIAL_WIN_IN_MODE: Optional[int] = None
+
+
 def _enable_vt_mode_windows() -> None:
-    """Enable Virtual Terminal Processing on Windows console for ANSI escape sequences."""
+    """Enable Virtual Terminal Processing and raw Ctrl+C input on Windows consoles."""
+    global _INITIAL_WIN_OUT_MODE, _INITIAL_WIN_IN_MODE
+    if os.name != "nt":
+        return
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.argtypes = [ctypes.c_int]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.GetConsoleMode.restype = ctypes.c_int
+        kernel32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.SetConsoleMode.restype = ctypes.c_int
+
+        invalid_handles = (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+        hOut = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if hOut not in invalid_handles:
+            mode = ctypes.c_ulong()
+            if kernel32.GetConsoleMode(hOut, ctypes.byref(mode)):
+                if _INITIAL_WIN_OUT_MODE is None:
+                    _INITIAL_WIN_OUT_MODE = mode.value
+                # 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                kernel32.SetConsoleMode(hOut, mode.value | 0x0004)
+        if sys.stdin.isatty():
+            hIn = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+            if hIn not in invalid_handles:
+                in_mode = ctypes.c_ulong()
+                if kernel32.GetConsoleMode(hIn, ctypes.byref(in_mode)):
+                    if _INITIAL_WIN_IN_MODE is None:
+                        _INITIAL_WIN_IN_MODE = in_mode.value
+                    # 0x0200 = ENABLE_VIRTUAL_TERMINAL_INPUT
+                    # Clear 0x0001 (ENABLE_PROCESSED_INPUT) so Ctrl+C is read as '\x03'
+                    # by Thule instead of broadcasting CTRL_C_EVENT to parent launchers.
+                    if not kernel32.SetConsoleMode(hIn, (in_mode.value | 0x0200) & ~0x0001):
+                        kernel32.SetConsoleMode(hIn, in_mode.value & ~0x0001)
+    except Exception:
+        pass
+
+
+def _restore_windows_console_mode() -> None:
+    """Restore original Windows console input/output modes saved before TUI startup."""
     if os.name != "nt":
         return
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
-        hOut = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-        if hOut and hOut != -1:
-            mode = ctypes.c_ulong()
-            if kernel32.GetConsoleMode(hOut, ctypes.byref(mode)):
-                # 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING, 0x0008 = DISABLE_NEWLINE_AUTO_RETURN
-                kernel32.SetConsoleMode(hOut, mode.value | 0x0004 | 0x0008)
-        hIn = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
-        if hIn and hIn != -1:
-            in_mode = ctypes.c_ulong()
-            if kernel32.GetConsoleMode(hIn, ctypes.byref(in_mode)):
-                # 0x0200 = ENABLE_VIRTUAL_TERMINAL_INPUT
-                kernel32.SetConsoleMode(hIn, in_mode.value | 0x0200)
+        kernel32.GetStdHandle.argtypes = [ctypes.c_int]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.SetConsoleMode.restype = ctypes.c_int
+
+        invalid_handles = (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+        if _INITIAL_WIN_IN_MODE is not None:
+            hIn = kernel32.GetStdHandle(-10)
+            if hIn not in invalid_handles:
+                kernel32.SetConsoleMode(hIn, _INITIAL_WIN_IN_MODE)
+        if _INITIAL_WIN_OUT_MODE is not None:
+            hOut = kernel32.GetStdHandle(-11)
+            if hOut not in invalid_handles:
+                kernel32.SetConsoleMode(hOut, _INITIAL_WIN_OUT_MODE)
     except Exception:
         pass
 
@@ -198,7 +253,9 @@ if os.name == "nt":
 
 def _restore_terminal_state() -> None:
     global _TUI_ACTIVE
-    if os.name != "nt" and _INITIAL_TERMIOS is not None:
+    if os.name == "nt":
+        _restore_windows_console_mode()
+    elif _INITIAL_TERMIOS is not None:
         try:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, _INITIAL_TERMIOS)
         except Exception:
@@ -363,6 +420,19 @@ def _read_key_windows(timeout: Optional[float] = None) -> str:
         }
         if seq in seq_map:
             return seq_map[seq]
+        m_sgr = re.match(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$", seq)
+        if m_sgr:
+            btn = int(m_sgr.group(1))
+            col = int(m_sgr.group(2))
+            row = int(m_sgr.group(3))
+            ev = m_sgr.group(4)
+            if btn == 64:
+                return "WHEEL_UP"
+            if btn == 65:
+                return "WHEEL_DOWN"
+            if ev == "M" and (btn & 3) == 0:
+                return f"MOUSE:{col}:{row}"
+            return ""
         return ""
 
     # 3. Standard control keys
@@ -2966,65 +3036,409 @@ class LocalAICLI:
             else:
                 self.config.model = saved_model
 
-    def select_session_menu(self, header_fn=None, centered: bool = True, title: str = "Select Chat Session:") -> bool:
-        """
-        Interactive session picker CLI UI.
-        Presents '+ New Session' at the top of the list, followed by existing saved sessions.
-        """
-        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        files = sorted(
-            SESSIONS_DIR.glob("*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True
-        )
+    @staticmethod
+    def _format_relative_time(ts: float) -> str:
+        now = time.time()
+        diff = max(0, int(now - ts))
+        if diff < 60:
+            return "just now"
+        if diff < 3600:
+            return f"{diff // 60}m ago"
+        if diff < 86400:
+            return f"{diff // 3600}h ago"
+        if diff < 7 * 86400:
+            return f"{diff // 86400}d ago"
+        dt = datetime.fromtimestamp(ts)
+        if dt.year == datetime.now().year:
+            return dt.strftime("%b %d")
+        return dt.strftime("%Y-%m-%d")
 
-        entries = []
-        for f in files[:40]:
-            try:
-                data = json.loads(f.read_text(encoding="utf-8"))
-                s_title = (data.get("title") or data.get("name") or f.stem).strip().replace("\n", " ")
-                if len(s_title) > 36:
-                    s_title = s_title[:33] + "..."
-                updated = data.get("updated", "")
-                if not updated:
-                    updated = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-                msgs = data.get("messages", [])
-                user_msgs = [m for m in msgs if m.get("role") == "user"]
-                turns = len(user_msgs) or len(msgs)
-                model_str = data.get("model", "")
-                mod_tag = f" [{model_str.split(':')[-1]}]" if model_str else ""
-                label = f"{s_title:<36} | {updated}{mod_tag} ({turns} turns)"
-                entries.append((f, data, label))
-            except Exception:
-                entries.append((f, {}, f.stem))
-
-        options = ["+ New Session"] + [label for _, _, label in entries]
+    def select_session_menu(self, header_fn=None, centered: bool = True, title: str = "Select Chat Session") -> bool:
+        """
+        Polished interactive session picker UI with rounded table, relative timestamps,
+        active-session badge, live preview panel, '/' search filter, and '[d]' delete.
+        """
+        self._ensure_sane_tty()
+        sys.stdout.write("\033[?1000h\033[?1006h")
+        sys.stdout.flush()
 
         h_fn = header_fn or self.render_startup_banner
-        idx = self.select_menu(
-            title,
-            options,
-            header_fn=h_fn,
-            centered=centered,
-        )
+        is_startup = h_fn == self.render_startup_banner
+        heading = title.rstrip(":").upper()
+        home_str = str(Path.home())
 
-        if idx < 0:
-            if not self.session_id:
-                self.new_session()
-            return False
-
-        if idx == 0:
-            self.new_session()
-            return True
-        else:
-            f, data, _ = entries[idx - 1]
-            if not data:
+        def _load_rows() -> List[Dict[str, Any]]:
+            SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+            files = sorted(
+                SESSIONS_DIR.glob("*.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            cur_cwd_short = str(Path.cwd()).replace(home_str, "~")
+            rows: List[Dict[str, Any]] = [
+                {
+                    "kind": "new",
+                    "id": "",
+                    "file": None,
+                    "data": {},
+                    "title": "+ New Chat Session",
+                    "model": f"{self.config.provider}/{self.config.model}",
+                    "model_short": self.config.model,
+                    "turns": "new",
+                    "rel_time": "now",
+                    "updated_full": "Start fresh",
+                    "cwd": cur_cwd_short,
+                    "preview": f"Start a fresh conversation in {cur_cwd_short} with {self.config.provider}/{self.config.model}",
+                    "tokens": 0,
+                    "active": False,
+                }
+            ]
+            for f in files[:50]:
                 try:
+                    st = f.stat()
                     data = json.loads(f.read_text(encoding="utf-8"))
+                    s_id = data.get("id") or f.stem
+                    s_title = (data.get("title") or data.get("name") or f.stem).strip().replace("\n", " ")
+                    msgs = data.get("messages", [])
+                    user_msgs = [
+                        (m.get("content") or "").strip().replace("\n", " ")
+                        for m in msgs
+                        if m.get("role") == "user" and (m.get("content") or "").strip()
+                    ]
+                    turns = len(user_msgs) or len(msgs)
+                    last_preview = user_msgs[-1] if user_msgs else "(empty session)"
+                    model_str = data.get("model", "")
+                    model_short = model_str.split(":", 1)[-1] if model_str else "—"
+                    cwd_raw = data.get("cwd", "")
+                    cwd_short = cwd_raw.replace(home_str, "~") if cwd_raw else "—"
+                    updated_full = data.get("updated") or datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+                    tokens = int(data.get("prompt_tokens", 0) or 0) + int(data.get("completion_tokens", 0) or 0)
+                    rows.append(
+                        {
+                            "kind": "session",
+                            "id": s_id,
+                            "file": f,
+                            "data": data,
+                            "title": s_title,
+                            "model": model_str or "—",
+                            "model_short": model_short,
+                            "turns": str(turns),
+                            "rel_time": self._format_relative_time(st.st_mtime),
+                            "updated_full": updated_full,
+                            "cwd": cwd_short,
+                            "preview": last_preview,
+                            "tokens": tokens,
+                            "active": bool(self.session_id and s_id == self.session_id),
+                        }
+                    )
                 except Exception:
-                    data = {}
-            self.load_session_data(f, data)
-            return True
+                    rows.append(
+                        {
+                            "kind": "session",
+                            "id": f.stem,
+                            "file": f,
+                            "data": {},
+                            "title": f.stem,
+                            "model": "—",
+                            "model_short": "—",
+                            "turns": "?",
+                            "rel_time": "—",
+                            "updated_full": "—",
+                            "cwd": "—",
+                            "preview": "(unable to parse session metadata)",
+                            "tokens": 0,
+                            "active": bool(self.session_id and f.stem == self.session_id),
+                        }
+                    )
+            return rows
+
+        all_rows = _load_rows()
+        idx = 0
+        scroll = 0
+        filter_q = ""
+        filtering = False
+        confirm_delete = False
+        status_note = ""
+
+        while True:
+            if filter_q:
+                q_low = filter_q.lower()
+                filtered = [
+                    r for r in all_rows
+                    if r["kind"] == "new"
+                    or q_low in r["title"].lower()
+                    or q_low in r["model"].lower()
+                    or q_low in r["cwd"].lower()
+                    or q_low in r["preview"].lower()
+                ]
+            else:
+                filtered = all_rows
+
+            if not filtered:
+                filtered = all_rows[:1]
+            idx = max(0, min(idx, len(filtered) - 1))
+
+            self.clear()
+            h_fn()
+
+            w = max(64, self.console.width)
+            h = max(16, self.console.height)
+            header_rows = (12 if h < 30 else 16) if is_startup else 4
+            show_preview_panel = (h - header_rows) >= 14
+            # Reserve rows for title (1), table chrome (4), preview panel (4) or detail (1), footer (2)
+            reserved_rows = header_rows + (11 if show_preview_panel else 8)
+            max_rows = max(3, h - reserved_rows)
+
+            if idx < scroll:
+                scroll = idx
+            elif idx >= scroll + max_rows:
+                scroll = idx - max_rows + 1
+            scroll = max(0, min(scroll, max(0, len(filtered) - max_rows)))
+            visible = filtered[scroll : scroll + max_rows]
+
+            saved_count = max(0, len(all_rows) - 1)
+            if filtering:
+                sub = f"filter: /{filter_q}_"
+            elif filter_q:
+                sub = f"filter: '{filter_q}' · {max(0, len(filtered) - 1)} of {saved_count} saved"
+            elif saved_count == 0:
+                sub = "no saved sessions yet"
+            elif saved_count == 1:
+                sub = "1 saved session"
+            else:
+                sub = f"{saved_count} saved sessions"
+
+            title_str = f"{heading}  ({sub})"
+            self.console.print(
+                Align.center(
+                    universal_gradient_text(
+                        title_str,
+                        self.colors,
+                        max(0, (w - len(title_str)) // 2),
+                        w,
+                        bold=True,
+                    )
+                )
+            )
+
+            table_w = min(max(62, w - 8), 112)
+            # 5 cols: 6 borders + 10 padding (1 each side) + 2 pointer col = 18 chars fixed
+            inner_cols_w = max(44, table_w - 18)
+            c_turns_w = 6
+            c_time_w = 10
+            c_model_w = max(14, min(26, int(inner_cols_w * 0.28)))
+            c_title_w = max(20, inner_cols_w - c_turns_w - c_time_w - c_model_w)
+
+            table = Table(
+                box=ROUNDED,
+                border_style=self.colors["accent"],
+                header_style="bold",
+                expand=False,
+                padding=(0, 1),
+            )
+            table.add_column("", width=2, no_wrap=True)
+            table.add_column("Session", width=c_title_w, no_wrap=True, overflow="ellipsis")
+            table.add_column("Model", width=c_model_w, no_wrap=True, overflow="ellipsis")
+            table.add_column("Turns", width=c_turns_w, justify="right", no_wrap=True)
+            table.add_column("Updated", width=c_time_w, justify="right", no_wrap=True)
+
+            for off, row in enumerate(visible):
+                real_i = scroll + off
+                sel = real_i == idx
+                ptr = Text("›" if sel else " ", style=f"bold {self.colors['grad_start']}" if sel else "dim")
+
+                if row["kind"] == "new":
+                    title_cell = Text()
+                    title_cell.append("✦ ", style=f"bold {self.colors['ok']}")
+                    title_cell.append(
+                        "New Chat Session",
+                        style=f"bold {self.colors['grad_start']}" if sel else f"bold {self.colors['ok']}",
+                    )
+                    model_cell = Text(row["model_short"], style="bold" if sel else "dim")
+                    turns_cell = Text("new", style=self.colors["ok"])
+                    time_cell = Text("ready", style=self.colors["ok"] if sel else "dim")
+                else:
+                    title_cell = Text()
+                    if row["active"]:
+                        title_cell.append("● ", style=f"bold {self.colors['ok']}")
+                    title_cell.append(
+                        row["title"],
+                        style=f"bold {self.colors['grad_start']}" if sel else "",
+                    )
+                    if row["active"]:
+                        title_cell.append(" [active]", style=f"dim {self.colors['ok']}")
+                    model_cell = Text(
+                        row["model_short"],
+                        style=f"bold {self.colors['grad_end']}" if sel else self.colors["grad_end"],
+                    )
+                    turns_cell = Text(row["turns"], style="bold" if sel else "dim")
+                    time_cell = Text(row["rel_time"], style="bold" if sel else "dim")
+
+                table.add_row(ptr, title_cell, model_cell, turns_cell, time_cell)
+
+            self.console.print(Align.center(table))
+
+            cur = filtered[idx]
+            if confirm_delete and cur["kind"] == "session":
+                del_msg = Text()
+                del_msg.append("Delete session ", style=f"bold {self.colors['warn']}")
+                del_msg.append(f"'{cur['title'][:42]}'", style="bold")
+                del_msg.append("? Press ", style=f"{self.colors['warn']}")
+                del_msg.append("[y]", style=f"bold {self.colors['err']}")
+                del_msg.append(" to confirm or any other key to cancel.", style="dim")
+                self.console.print(
+                    Align.center(
+                        Panel(
+                            del_msg,
+                            box=ROUNDED,
+                            border_style=self.colors["warn"],
+                            width=table_w,
+                            padding=(0, 2),
+                        )
+                    )
+                )
+            elif show_preview_panel:
+                preview_lines: List[Text] = []
+                meta_t = Text()
+                meta_t.append("dir: ", style="dim")
+                meta_t.append(cur["cwd"], style=self.colors["grad_end"] if cur["kind"] == "session" else "dim")
+                meta_t.append("   ·   ", style="dim")
+                meta_t.append(cur["updated_full"], style="dim")
+                if cur["tokens"]:
+                    tok_k = f"{cur['tokens'] / 1000:.1f}k" if cur["tokens"] >= 1000 else str(cur["tokens"])
+                    meta_t.append(f"   ·   {tok_k} tokens", style="dim")
+                if status_note:
+                    meta_t.append(f"   ·   {status_note}", style=self.colors["ok"])
+                preview_lines.append(meta_t)
+
+                snippet_w = max(32, table_w - 10)
+                snip = cur["preview"]
+                if len(snip) > snippet_w:
+                    snip = snip[: snippet_w - 1] + "…"
+                snip_t = Text()
+                snip_t.append("› " if cur["kind"] == "session" else "  ", style=self.colors["grad_start"])
+                snip_t.append(snip, style="" if cur["kind"] == "session" else "dim")
+                preview_lines.append(snip_t)
+
+                self.console.print(
+                    Align.center(
+                        Panel(
+                            Group(*preview_lines),
+                            box=ROUNDED,
+                            border_style="dim",
+                            width=table_w,
+                            padding=(0, 2),
+                        )
+                    )
+                )
+            else:
+                detail_txt = f"{cur['cwd']} · {cur['preview'][: max(20, w - 36)]}"
+                if status_note:
+                    detail_txt = f"{status_note}  |  {detail_txt}"
+                sys.stdout.write(f"\033[{h - 2};1H\033[K")
+                sys.stdout.flush()
+                self.console.print(Align.center(Text(detail_txt, style="dim")), end="")
+
+            page_info = ""
+            if len(filtered) > max_rows:
+                up_m = "▲ " if scroll > 0 else "  "
+                dn_m = " ▼" if (scroll + max_rows) < len(filtered) else "  "
+                page_info = f"{up_m}{scroll + 1}–{scroll + len(visible)} of {len(filtered)}{dn_m}   |   "
+
+            sys.stdout.write(f"\033[{h - 1};1H\033[K")
+            sys.stdout.flush()
+            self.console.print(
+                Align.center(
+                    Text(
+                        f"{page_info}[↑/↓] Select   [Enter] Open   [n] New   [/] Search   [d] Delete   [Esc] Cancel",
+                        style="dim",
+                    )
+                ),
+                end="",
+            )
+
+            key = read_key()
+            status_note = ""
+            if key == "RESIZE":
+                continue
+
+            if confirm_delete:
+                confirm_delete = False
+                if key in ("y", "Y") and cur["kind"] == "session" and cur["file"] is not None:
+                    try:
+                        cur["file"].unlink(missing_ok=True)
+                        status_note = f"Deleted '{cur['title'][:28]}'"
+                    except Exception:
+                        status_note = "Could not delete session"
+                    all_rows = _load_rows()
+                    idx = max(0, min(idx, len(all_rows) - 1))
+                continue
+
+            if filtering:
+                if key in ("ENTER",):
+                    filtering = False
+                elif key == "ESC":
+                    filtering = False
+                    filter_q = ""
+                    idx = 0
+                    scroll = 0
+                elif key == "BACKSPACE":
+                    filter_q = filter_q[:-1]
+                    idx = 0
+                    scroll = 0
+                elif len(key) == 1 and key.isprintable():
+                    filter_q += key
+                    idx = 0
+                    scroll = 0
+                continue
+
+            if key in ("UP", "WHEEL_UP"):
+                idx = (idx - 1) % len(filtered)
+            elif key in ("DOWN", "WHEEL_DOWN"):
+                idx = (idx + 1) % len(filtered)
+            elif key == "PGUP":
+                idx = max(0, idx - max_rows)
+            elif key == "PGDN":
+                idx = min(len(filtered) - 1, idx + max_rows)
+            elif key == "HOME":
+                idx = 0
+            elif key == "END":
+                idx = len(filtered) - 1
+            elif key == "/":
+                filtering = True
+                filter_q = ""
+                idx = 0
+                scroll = 0
+            elif key in ("n", "N"):
+                self.new_session()
+                return True
+            elif key in ("d", "D", "DEL"):
+                if filtered[idx]["kind"] == "session":
+                    confirm_delete = True
+            elif key == "ENTER":
+                chosen = filtered[idx]
+                if chosen["kind"] == "new":
+                    self.new_session()
+                    return True
+                f = chosen["file"]
+                data = chosen["data"]
+                if not data and f is not None:
+                    try:
+                        data = json.loads(f.read_text(encoding="utf-8"))
+                    except Exception:
+                        data = {}
+                if f is not None:
+                    self.load_session_data(f, data)
+                return True
+            elif key in ("ESC", "q", "Q"):
+                if filter_q:
+                    filter_q = ""
+                    idx = 0
+                    scroll = 0
+                    continue
+                if not self.session_id:
+                    self.new_session()
+                return False
 
     def _notify_turn_finished(self, elapsed_sec: float, summary: str) -> None:
         if not self.config.notify_long_turns:
@@ -4148,7 +4562,9 @@ class LocalAICLI:
         tmp = BASE_DIR / f"draft_prompt_{os.getpid()}.md"
         tmp.write_text(initial_text)
         saved_tty = None
-        if os.name != "nt" and sys.stdin.isatty():
+        if os.name == "nt":
+            _restore_windows_console_mode()
+        elif sys.stdin.isatty():
             try:
                 saved_tty = termios.tcgetattr(sys.stdin.fileno())
                 if _INITIAL_TERMIOS is not None:
@@ -4160,6 +4576,8 @@ class LocalAICLI:
             sys.stdout.flush()
             subprocess.call([*shlex.split(editor), str(tmp)])
         finally:
+            if os.name == "nt":
+                _enable_vt_mode_windows()
             if _TUI_ACTIVE:
                 sys.stdout.write("\033[?1049h\033[?2004h\033[?1000h\033[?1006h\033[?25l")
                 sys.stdout.flush()
@@ -7182,9 +7600,12 @@ class LocalAICLI:
     async def _watch_esc_interrupt(self, cancel_event: asyncio.Event, target_task: asyncio.Task) -> None:
         if os.name == "nt":
             while not cancel_event.is_set() and not target_task.done():
+                if self._pause_esc_watcher:
+                    await asyncio.sleep(0.05)
+                    continue
                 if msvcrt.kbhit():
                     ch = msvcrt.getwch()
-                    if ch == "\x1b":
+                    if ch in ("\x1b", "\x03"):
                         cancel_event.set()
                         target_task.cancel()
                         return

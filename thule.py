@@ -20,6 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -38,6 +39,58 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
+
+CHANGELOG: List[Dict[str, Any]] = [
+    {
+        "version": "1.0.0",
+        "date": "2026-12-04",
+        "title": "Model Switcher Fix & Built-in Changelog",
+        "changes": [
+            ("Fixed", "Selecting a model from /models no longer opens the session select screen."),
+            ("Added", "Built-in Changelog viewer accessible via /changelog, --changelog, Command Palette, /docs changelog, and [c] on the startup screen."),
+        ],
+    },
+    {
+        "version": "1.0.0-rc3",
+        "date": "2026-11-30",
+        "title": "Windows Support, Session Picker & Thinking Depth",
+        "changes": [
+            ("Added", "Windows console support: Virtual Terminal ANSI mode, _read_key_windows input & escape handling, resize detection, and cross-platform clipboard reading."),
+            ("Added", "Interactive session picker (+ New Session and saved session resume) on startup and via /sessions."),
+            ("Added", "Configurable reasoning depth (/thinking: off, low, medium, high) and Settings toggle for Ollama, Anthropic, and OpenAI-compatible endpoints."),
+        ],
+    },
+    {
+        "version": "1.0.0-rc2",
+        "date": "2026-11-16",
+        "title": "MCP Servers, Claude Skills & Power Commands",
+        "changes": [
+            ("Added", "Model Context Protocol (MCP) server manager and /mcp tab for stdio JSON-RPC tools (Obsidian, Roblox, and custom servers)."),
+            ("Added", "Claude Code SKILL.md compatibility with YAML frontmatter and direct /<skill> invocation."),
+            ("Added", "New commands and UX upgrades: /fork, /copy code-block selector, /context budget inspector, /memory, /permissions, /paste clipboard images, /nudge, Gemini model discovery, mouse tab navigation, and long-turn notifications."),
+        ],
+    },
+    {
+        "version": "1.0.0-rc1",
+        "date": "2026-11-14",
+        "title": "Initial Release",
+        "changes": [
+            ("Added", "Thule Local AI CLI terminal coding assistant and multi-agent / workflow orchestrator."),
+            ("Added", "Build vs Plan modes, file/shell/git/diff/repo-map tools, checkpoints & /rewind, Markdown artifacts, hot-reloading Python plugins, lifecycle hooks, and custom visual themes."),
+        ],
+    },
+]
+
+
+def format_changelog_markdown() -> str:
+    """Format the built-in Thule changelog as Markdown."""
+    lines: List[str] = [f"# Thule Changelog (v{__version__})", ""]
+    for release in CHANGELOG:
+        lines.append(f"## v{release['version']} ({release['date']}) — {release['title']}")
+        for category, summary in release["changes"]:
+            lines.append(f"- **{category}**: {summary}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 _READ_KEY_PUSHBACK = bytearray()
 if os.name == "nt":
@@ -1280,7 +1333,7 @@ Keyboard shortcuts:
 - Ctrl+T: quick switch theme.
 - Ctrl+M: quick switch model from endpoint.
 - PageUp / PageDown / Mouse wheel: scroll chat viewport.
-Commands: /help, /docs, /create, /mode, /diff, /git, /commit, /map, /artifacts, /rewind, /tasks, /hooks, /plugins, /theme, /sessions, /new, /undo, /redo, /compact, /auto, /init, /export, /editor, /clear, /exit."""
+Commands: /help, /changelog, /docs, /create, /mode, /diff, /git, /commit, /map, /artifacts, /rewind, /tasks, /hooks, /plugins, /theme, /sessions, /new, /undo, /redo, /compact, /auto, /init, /export, /editor, /clear, /exit."""
 }
 
 
@@ -1319,8 +1372,14 @@ def load_documentation(topic: str = "all") -> str:
         "configure": "configuration",
         "setting": "configuration",
         "settings": "configuration",
+        "change": "changelog",
+        "changelog": "changelog",
+        "release": "changelog",
+        "whatsnew": "changelog",
     }
     canon = alias_map.get(topic_clean, topic_clean)
+    if canon == "changelog":
+        return format_changelog_markdown().strip()
 
     search_paths = [
         Path.cwd() / "docs" / f"{canon}.md",
@@ -3337,7 +3396,7 @@ class LocalAICLI:
             self.console.print(
                 Align.center(
                     Text(
-                        "[↑/↓ or Scroll] Select   [Enter] Configure / Launch   [r] Re-probe Local   [t] Theme   [q] Quit",
+                        "[↑/↓ or Scroll] Select   [Enter] Configure / Launch   [r] Re-probe Local   [t] Theme   [c] Changelog   [q] Quit",
                         style="dim",
                     )
                 ),
@@ -3361,6 +3420,8 @@ class LocalAICLI:
                 tnames = list(load_themes().keys())
                 self.config.theme = tnames[(tnames.index(self.config.theme) + 1) % len(tnames)]
                 self.config.save()
+            elif key in ("c", "C"):
+                self.show_changelog_modal(header_fn=self.render_startup_banner)
             elif key in ("q", "Q"):
                 raise KeyboardInterrupt
             elif key == "ENTER":
@@ -3938,6 +3999,7 @@ class LocalAICLI:
             ("/init", "Generate AGENTS.md project context in current directory"),
             ("/export", "Export current conversation to Markdown"),
             ("/editor", "Compose multi-line prompt in $EDITOR"),
+            ("/changelog", "View Thule release history and recent changes"),
             ("/help", "Show all slash commands & keybindings"),
         ]
         idx = self.select_menu(
@@ -3998,8 +4060,6 @@ class LocalAICLI:
                 entries.append((f"gemini:{gm}", f"[gemini] {gm}{cur}"))
 
         options = [lbl for _, lbl in entries] + ["+ Enter custom provider:model (e.g. ollama:qwen3:8b or gemini:gemini-2.5-pro)..."]
-        # Before selecting a model, select a chat session first
-        self.select_session_menu(header_fn=self.render_header, centered=True)
         idx = self.select_menu(
             f"Select Active Model (current: {self.config.provider}:{self.config.model}):",
             options,
@@ -4014,11 +4074,13 @@ class LocalAICLI:
                 if entered_key:
                     os.environ["GEMINI_API_KEY"] = entered_key
                     self.config.api_key = entered_key
-            self._apply_provider_model(spec)
+            applied = self._apply_provider_model(spec)
+            self.chat_items.append(f"[{self.colors['ok']}]Active model switched to [bold]{applied}[/][/]")
         else:
             val = self._prompt_line_field("Model (provider:model or model)", f"{self.config.provider}:{self.config.model}")
             if val:
-                self._apply_provider_model(val)
+                applied = self._apply_provider_model(val)
+                self.chat_items.append(f"[{self.colors['ok']}]Active model switched to [bold]{applied}[/][/]")
 
     def switch_theme_picker(self) -> None:
         themes = load_themes()
@@ -4508,6 +4570,122 @@ class LocalAICLI:
             elif key in ("ESC", "ENTER", "q", "Q"):
                 return
 
+    def show_changelog_modal(self, header_fn=None) -> None:
+        self._ensure_sane_tty()
+        sys.stdout.write("\033[?1000h\033[?1006h")
+        sys.stdout.flush()
+
+        h_fn = header_fn or self.render_header
+        is_startup = header_fn is not None and header_fn == self.render_startup_banner
+        scroll = 0
+
+        while True:
+            self.clear()
+            h_fn()
+
+            w = max(64, self.console.width)
+            h = max(16, self.console.height)
+            panel_w = min(max(60, w - 8), 108)
+            inner_w = max(44, panel_w - 6)
+
+            lines: List[Text] = []
+            for r_idx, release in enumerate(CHANGELOG):
+                if r_idx > 0:
+                    lines.append(Text(""))
+                hdr = Text()
+                hdr.append(f"v{release['version']}", style=f"bold {self.colors['grad_start']}")
+                hdr.append(f"  ({release['date']})", style="dim")
+                hdr.append(f"  — {release['title']}", style="bold")
+                lines.append(hdr)
+                lines.append(Text("─" * min(inner_w, 72), style="dim"))
+
+                for category, summary in release["changes"]:
+                    cat_low = category.lower()
+                    if cat_low == "fixed":
+                        badge_style = f"bold {self.colors['warn']}"
+                    elif cat_low == "added":
+                        badge_style = f"bold {self.colors['ok']}"
+                    else:
+                        badge_style = f"bold {self.colors['grad_end']}"
+                    prefix_label = f"  [{category}] "
+                    wrap_w = max(24, inner_w - len(prefix_label))
+                    wrapped = textwrap.wrap(summary, width=wrap_w) or [summary]
+                    for w_i, chunk in enumerate(wrapped):
+                        row_t = Text()
+                        if w_i == 0:
+                            row_t.append("  ")
+                            row_t.append(f"[{category}]", style=badge_style)
+                            row_t.append(f" {chunk}")
+                        else:
+                            row_t.append(" " * len(prefix_label) + chunk)
+                        lines.append(row_t)
+
+            if is_startup:
+                header_rows = 12 if h < 30 else 16
+            else:
+                header_rows = 4
+            max_lines = max(5, h - header_rows - 7)
+            max_scroll = max(0, len(lines) - max_lines)
+            scroll = max(0, min(scroll, max_scroll))
+            visible = lines[scroll : scroll + max_lines]
+
+            self.console.print(
+                Align.center(
+                    universal_gradient_text(
+                        f"THULE CHANGELOG  (v{__version__} · {len(CHANGELOG)} releases)",
+                        self.colors,
+                        max(0, (w - 42) // 2),
+                        w,
+                        bold=True,
+                    )
+                )
+            )
+
+            body = Group(*visible) if visible else Text("No changelog entries.", style="dim")
+            panel = Panel(
+                body,
+                box=ROUNDED,
+                border_style=self.colors["accent"],
+                width=panel_w,
+                padding=(0, 2),
+            )
+            self.console.print(Align.center(panel))
+
+            up_m = "▲ " if scroll > 0 else "  "
+            dn_m = " ▼" if scroll < max_scroll else "  "
+            end_line = min(len(lines), scroll + len(visible))
+            page_str = f"{up_m}lines {scroll + 1}–{end_line} of {len(lines)}{dn_m}"
+
+            sys.stdout.write(f"\033[{h - 1};1H\033[K")
+            sys.stdout.flush()
+            self.console.print(
+                Align.center(
+                    Text(
+                        f"{page_str}   |   [↑/↓ or Scroll] Scroll   [PgUp/PgDn] Page   [Esc / Enter / q] Close",
+                        style="dim",
+                    )
+                ),
+                end="",
+            )
+
+            key = read_key()
+            if key == "RESIZE":
+                continue
+            if key in ("UP", "WHEEL_UP"):
+                scroll = max(0, scroll - 1)
+            elif key in ("DOWN", "WHEEL_DOWN"):
+                scroll = min(max_scroll, scroll + 1)
+            elif key == "PGUP":
+                scroll = max(0, scroll - max_lines)
+            elif key == "PGDN":
+                scroll = min(max_scroll, scroll + max_lines)
+            elif key == "HOME":
+                scroll = 0
+            elif key == "END":
+                scroll = max_scroll
+            elif key in ("ESC", "ENTER", "q", "Q"):
+                return
+
     def handle_slash_command(self, text: str) -> bool:
         cmd = text.split()[0].lower()
         if cmd == "/nudge":
@@ -4762,6 +4940,9 @@ class LocalAICLI:
         if cmd == "/help":
             self.show_help_modal()
             return True
+        if cmd in ("/changelog", "/changes"):
+            self.show_changelog_modal()
+            return True
         if cmd == "/paste":
             pasted = _try_paste_clipboard_image()
             if pasted:
@@ -4971,6 +5152,7 @@ class LocalAICLI:
     # --------------------------------------------------------------------------
     SLASH_COMMANDS: List[tuple[str, str]] = [
         ("/help", "Show all slash commands & keybindings"),
+        ("/changelog", "View Thule release history and recent changes"),
         ("/docs", "Read Thule documentation (agents, themes, workflows, plugins, etc.)"),
         ("/mcp", "Open MCP Servers tab (Obsidian, Roblox, stdio JSON-RPC tools)"),
         ("/create", "AI-generate a workflow, agent, theme, or plugin"),
@@ -8982,6 +9164,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator.",
     )
     p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--changelog", action="store_true", help="Print the Thule changelog and exit")
     p.add_argument("-p", "--prompt", help="Run a one-shot headless prompt without launching the TUI")
     p.add_argument("--doctor", action="store_true", help="Run environment, endpoint, and plugin diagnostics")
     p.add_argument("--provider", help="Override provider (ollama, llamacpp, lmstudio, openrouter, gemini, openai)")
@@ -8999,6 +9182,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.changelog:
+        print(format_changelog_markdown(), end="")
+        return 0
     if args.doctor:
         return run_doctor()
 

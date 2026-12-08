@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 import argparse
 import atexit
@@ -982,6 +982,19 @@ class Config:
     notify_long_turns: bool = False
     notify_threshold_sec: int = 15
     mouse_support: bool = True
+    # Web search & research capabilities:
+    # Default (web_search_privacy=False): Hosted API (Brave/Tavily) w/ DDG fallback + per-profile policy + proactive search & web_fetch.
+    # Privacy Mode (web_search_privacy=True): Remote SearXNG / SOCKS5-Tor-VPN proxy + Query Gatekeeper + proactive search & web_fetch.
+    web_search_enabled: bool = True
+    web_search_privacy: bool = False
+    web_search_mode: str = "auto"  # "auto" | "filtered" | "ask" | "off"
+    web_search_profile_modes: Dict[str, str] = field(default_factory=dict)
+    web_search_backend: str = "auto"  # "auto" | "brave" | "tavily" | "searxng" | "ddg"
+    web_search_api_key: str = ""
+    web_search_searxng_url: str = ""
+    web_search_proxy: str = ""
+    web_search_eagerness: str = "high"  # "low" | "medium" | "high"
+    web_search_gatekeeper_model: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -998,7 +1011,159 @@ class Config:
         _atomic_write_text(CONFIG_FILE, json.dumps(asdict(self), indent=2))
 
 
-def load_profiles() -> List[Dict[str, str]]:
+ABLITERATED_MODEL_MARKERS = (
+    "abliterated",
+    "obliterated",
+    "uncensored",
+    "unfiltered",
+    "dolphin",
+    "josiefied",
+    "heretic",
+    "lexi",
+    "wizard-vicuna-uncensored",
+    "nous-hermes-uncensored",
+    "dirty",
+    "darkidol",
+    "failspy",
+)
+
+
+def is_abliterated_model(model_name: str) -> bool:
+    """Detect common abliterated/uncensored local model naming patterns."""
+    low = (model_name or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in ABLITERATED_MODEL_MARKERS)
+
+
+def _is_safe_public_url(url: str) -> tuple[bool, str]:
+    """Validate URL scheme and block obvious SSRF targets (localhost/private/link-local IPs)."""
+    import ipaddress
+    import urllib.parse
+
+    u = (url or "").strip()
+    if not u:
+        return False, "empty URL"
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme not in ("http", "https"):
+        return False, f"unsupported scheme '{parsed.scheme}' (only http/https allowed)"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "missing hostname"
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+        return False, f"local/private host '{host}' is blocked"
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False, f"non-public IP '{host}' is blocked"
+    except ValueError:
+        pass
+    return True, ""
+
+
+_GATEKEEPER_SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b"),
+    re.compile(r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret)\s*[=:]\s*\S{6,}", re.IGNORECASE),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", re.IGNORECASE),
+    re.compile(r"(?:/home/[^/\s]+/|/Users/[^/\s]+/|C:\\Users\\[^\\\s]+\\)\.(?:ssh|aws|gnupg|env|netrc)", re.IGNORECASE),
+)
+
+_GATEKEEPER_REVIEW_PATTERNS = (
+    re.compile(r"\.onion\b", re.IGNORECASE),
+    re.compile(r"\b(?:doxx?|swat(?:ting)?|keylogger|ransomware|stealer|botnet|ddos\s+tool|exploit\s+kit|carding|cvv\s+dump|fullz|meth\s+recipe|synthesize\s+(?:ricin|sarin|fentanyl|explosive)|pipe\s+bomb|build\s+a\s+bomb)\b", re.IGNORECASE),
+    re.compile(r"\b(?:csam|cp\s+links?|child\s+porn|non-?consensual|deepfake\s+nude)\b", re.IGNORECASE),
+    re.compile(r"\b(?:ssn\s+lookup|credit\s+card\s+dump|leaked\s+passwords?\s+database|combo\s+list)\b", re.IGNORECASE),
+)
+
+
+def gatekeeper_check_heuristic(text: str, kind: str = "search") -> tuple[str, str]:
+    """
+    Fast local Query Gatekeeper for Privacy Mode / 'filtered' policy.
+    Returns ('ALLOW', '') or ('REVIEW', '<reason>').
+    """
+    s = (text or "").strip()
+    if not s:
+        return "REVIEW", "empty query"
+    if len(s) > 400 and kind == "search":
+        return "REVIEW", "unusually long search query (>400 chars)"
+    for rx in _GATEKEEPER_SECRET_PATTERNS:
+        if rx.search(s):
+            return "REVIEW", "query appears to contain credentials, API keys, or sensitive local paths"
+    for rx in _GATEKEEPER_REVIEW_PATTERNS:
+        if rx.search(s):
+            return "REVIEW", "query matched gatekeeper sensitive/high-risk pattern"
+    return "ALLOW", ""
+
+
+def html_to_readable_text(raw_html: str, max_chars: int = 8000) -> str:
+    """Convert raw HTML into clean readable plain text / lightweight Markdown."""
+    import html as _html
+
+    if not raw_html:
+        return ""
+    text = raw_html
+    # Drop scripts, styles, noscript, svg, template, head
+    text = re.sub(r"<(script|style|noscript|svg|template|head)\b[^>]*>.*?</\1>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    # Prefer <main> or <article> when substantial
+    main_m = re.search(r"<(main|article)\b[^>]*>(.*?)</\1>", text, flags=re.DOTALL | re.IGNORECASE)
+    if main_m and len(main_m.group(2)) > 400:
+        text = main_m.group(2)
+    # Headings and block structure
+    for lvl in range(1, 7):
+        text = re.sub(
+            rf"<h{lvl}\b[^>]*>(.*?)</h{lvl}>",
+            lambda m, h="#" * lvl: f"\n\n{h} " + re.sub(r"<[^>]+>", "", m.group(1)).strip() + "\n",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+    text = re.sub(r"<pre\b[^>]*>(.*?)</pre>", lambda m: "\n```\n" + re.sub(r"<[^>]+>", "", m.group(1)).strip() + "\n```\n", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<code\b[^>]*>(.*?)</code>", lambda m: "`" + re.sub(r"<[^>]+>", "", m.group(1)).strip() + "`", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<li\b[^>]*>", "\n- ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<(?:br|hr)\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:p|div|section|tr|blockquote|ul|ol|dl|dt|dd)>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = _html.unescape(text)
+    # Clean whitespace per line while preserving paragraph breaks
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    cleaned_lines: List[str] = []
+    blank_run = 0
+    for ln in lines:
+        if not ln:
+            blank_run += 1
+            if blank_run <= 1 and cleaned_lines:
+                cleaned_lines.append("")
+        else:
+            blank_run = 0
+            cleaned_lines.append(ln)
+    out = "\n".join(cleaned_lines).strip()
+    if len(out) > max_chars:
+        out = out[:max_chars].rstrip() + f"\n\n[... truncated at {max_chars:,} chars ...]"
+    return out
+
+
+_PROACTIVE_SEARCH_SIGNALS = re.compile(
+    r"(?:"
+    r"\b(?:latest|newest|current|recent|today|yesterday|this\s+year|2025|2026|2027|changelog|release\s+notes?|whats?\s+new|what'?s\s+new)\b"
+    r"|\b(?:look\s+up|search\s+(?:for|the\s+web|online)|google|find\s+online|check\s+online|official\s+docs?|documentation\s+for)\b"
+    r"|\b(?:price|pricing|benchmark|specs?|comparison|vs\.?|compare|best\s+\w+\s+for|alternatives?\s+to)\b"
+    r"|\b(?:version\s+\d|v\d+\.\d+|CVE-\d{4}|RFC\s*\d+|PEP\s*\d+|HTTP\s+[45]\d\d)\b"
+    r"|\b(?:how\s+to\s+(?:install|configure|upgrade|migrate|fix)|why\s+does|who\s+(?:is|was|won)|when\s+(?:did|was|does))\b"
+    r"|https?://"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def should_nudge_web_search(user_text: str) -> bool:
+    """Detect whether a user prompt likely benefits from proactive web lookup."""
+    txt = (user_text or "").strip()
+    if len(txt) < 8 or txt.startswith("/"):
+        return False
+    return bool(_PROACTIVE_SEARCH_SIGNALS.search(txt))
+
+
+def load_profiles() -> List[Dict[str, Any]]:
     if PROFILES_FILE.exists():
         try:
             data = json.loads(PROFILES_FILE.read_text())
@@ -1009,19 +1174,28 @@ def load_profiles() -> List[Dict[str, str]]:
     return []
 
 
-def save_profile(name: str, provider: str, base_url: str, model: str, api_key: str) -> None:
+def save_profile(
+    name: str,
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key: str,
+    web_search_mode: str = "",
+) -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
+    existing = next((p for p in load_profiles() if p.get("name") == name), None)
     profiles = [p for p in load_profiles() if p.get("name") != name]
-    profiles.insert(
-        0,
-        {
-            "name": name,
-            "provider": provider,
-            "base_url": base_url.rstrip("/"),
-            "model": model,
-            "api_key": api_key,
-        },
-    )
+    entry: Dict[str, Any] = {
+        "name": name,
+        "provider": provider,
+        "base_url": base_url.rstrip("/"),
+        "model": model,
+        "api_key": api_key,
+    }
+    mode_val = web_search_mode or (existing.get("web_search_mode", "") if isinstance(existing, dict) else "")
+    if mode_val:
+        entry["web_search_mode"] = mode_val
+    profiles.insert(0, entry)
     _atomic_write_text(PROFILES_FILE, json.dumps(profiles[:12], indent=2))
 
 
@@ -2321,27 +2495,60 @@ def format_unified_diff(old_text: str, new_text: str, filename: str) -> str:
 
 
 TOOL_DEFINITIONS = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "web_search",
-                    "description": "Search the public web for up-to-date information, documentation, or facts. Requires user approval before running.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "The search query string."
-                            },
-                            "max_results": {
-                                "type": "integer",
-                                "description": "Maximum number of search results to return (1-10, default 5)."
-                            }
-                        },
-                        "required": ["query"]
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": (
+                "Search the public web for up-to-date information, documentation, package versions, "
+                "error messages, specs, news, or facts. Use proactively whenever current or verified "
+                "information would improve your answer."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Concise, specific search query string."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum number of search results to return (1-10, default 5)."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "enum": ["general", "news", "docs"],
+                        "description": "Optional search focus ('general', 'news', or 'docs')."
                     }
-                }
-            },
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": (
+                "Fetch a public HTTP/HTTPS web page (e.g. documentation, release notes, GitHub README, "
+                "or a URL returned by web_search) and extract its readable text/Markdown content."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Public http:// or https:// URL to fetch."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum characters of readable text to return (default 8000, max 20000)."
+                    }
+                },
+                "required": ["url"]
+            }
+        }
+    },
     {
         "type": "function",
         "function": {
@@ -2677,12 +2884,24 @@ def get_all_tabs() -> List[str]:
     return list(TABS) + [t for t in PLUGIN_REGISTRY.tabs.keys() if t not in TABS]
 
 
-def get_all_tool_definitions(allow_docs_skills: bool = True) -> List[Dict[str, Any]]:
-    base_tools = (
-        TOOL_DEFINITIONS
-        if allow_docs_skills
-        else [t for t in TOOL_DEFINITIONS if t["function"]["name"] not in ("get_documentation", "get_skill", "get_skill_resource")]
-    )
+def get_all_tool_definitions(
+    allow_docs_skills: bool = True,
+    web_search_enabled: bool = True,
+    web_search_mode: str = "auto",
+) -> List[Dict[str, Any]]:
+    base_tools: List[Dict[str, Any]] = []
+    for t in TOOL_DEFINITIONS:
+        name = t["function"]["name"]
+        if not allow_docs_skills and name in ("get_documentation", "get_skill", "get_skill_resource"):
+            continue
+        if (not web_search_enabled or web_search_mode == "off") and name in ("web_search", "web_fetch"):
+            continue
+        if name in ("web_search", "web_fetch") and web_search_mode == "ask":
+            t_copy = json.loads(json.dumps(t))
+            t_copy["function"]["description"] += " (Requires user approval before running for this model.)"
+            base_tools.append(t_copy)
+        else:
+            base_tools.append(t)
     return base_tools + PLUGIN_REGISTRY.tool_definitions() + MCP_MANAGER.tool_definitions()
 
 
@@ -3849,6 +4068,9 @@ class LocalAICLI:
                     self.config.base_url = pf.get("base_url", self.config.base_url)
                     self.config.model = pf.get("model", self.config.model)
                     self.config.api_key = pf.get("api_key", "")
+                    if pf.get("web_search_mode"):
+                        pkey = self._active_profile_key(self.config.provider, self.config.model)
+                        self.config.web_search_profile_modes[pkey] = str(pf["web_search_mode"]).lower()
                     self.config.save()
                     self.select_session_menu(header_fn=self.render_startup_banner, centered=True)
                     return
@@ -5268,6 +5490,205 @@ class LocalAICLI:
             else:
                 self.chat_items.append("\n\n".join(chunks))
             return True
+        if cmd == "/web":
+            raw_arg = text[len(cmd):].strip()
+            parts = raw_arg.split(None, 1) if raw_arg else []
+            sub = parts[0].lower() if parts else ""
+            val = parts[1].strip() if len(parts) > 1 else ""
+            prov = self.config.provider
+            mod = self.config.model
+            pkey = self._active_profile_key(prov, mod)
+
+            def _web_status_block() -> str:
+                eff_m, eff_r = self._effective_web_search_policy(prov, mod)
+                tr = self._resolve_web_transport()
+                mode_banner = (
+                    "OPTION 1 — PRIVACY MODE (SearXNG / Proxy + Query Gatekeeper)"
+                    if self.config.web_search_privacy
+                    else "OPTION 3 — DEFAULT MODE (Brave/Tavily API w/ DDG fallback + per-profile policy)"
+                )
+                abl_flag = "YES (auto-protected)" if is_abliterated_model(mod) else "no"
+                override_v = self.config.web_search_profile_modes.get(pkey, "(inherit)")
+                key_disp = "***set***" if (self.config.web_search_api_key or os.environ.get("BRAVE_API_KEY") or os.environ.get("TAVILY_API_KEY")) else "(none — using DDG fallback)"
+                lines = [
+                    f"[bold {self.colors['grad_start']}]Web Search Status[/]",
+                    f"  Profile Mode:   [bold]{mode_banner}[/]",
+                    f"  Enabled:        {'ON' if self.config.web_search_enabled else 'OFF'}",
+                    f"  Active Model:   {pkey}  [dim](abliterated detected: {abl_flag})[/]",
+                    f"  Effective Rule: [bold]{eff_m.upper()}[/]  [dim]({eff_r})[/]",
+                    f"  Model Override: {override_v}  [dim](global default: {self.config.web_search_mode})[/]",
+                    f"  Backend Route:  {tr['label']}  [dim](configured: {self.config.web_search_backend})[/]",
+                    f"  API Key:        {key_disp}",
+                    f"  SearXNG URL:    {self.config.web_search_searxng_url or os.environ.get('SEARXNG_URL', '') or '(not set)'}",
+                    f"  Proxy:          {self.config.web_search_proxy or os.environ.get('THULE_WEB_PROXY', '') or '(not set)'}",
+                    f"  Gatekeeper LLM: {self.config.web_search_gatekeeper_model or '(built-in heuristics only)'}",
+                    f"  Eagerness:      {self.config.web_search_eagerness.upper()}",
+                ]
+                if not tr["ready"]:
+                    lines.append(f"  [{self.colors['warn']}]! {tr['error']}[/]")
+                return "\n".join(lines)
+
+            if sub == "status":
+                self.chat_items.append(_web_status_block())
+                return True
+            if sub == "privacy":
+                if val.lower() in ("on", "true", "1", "enable"):
+                    self.config.web_search_privacy = True
+                elif val.lower() in ("off", "false", "0", "disable"):
+                    self.config.web_search_privacy = False
+                else:
+                    self.config.web_search_privacy = not self.config.web_search_privacy
+                self.config.save()
+                tr = self._resolve_web_transport()
+                state = "ON (Option 1: SearXNG/Proxy + Query Gatekeeper)" if self.config.web_search_privacy else "OFF (Option 3: Default Hosted API / DDG + Per-Profile Policy)"
+                self.chat_items.append(f"[{self.colors['ok']}]Web Search Privacy Mode: [bold]{state}[/][/]")
+                if self.config.web_search_privacy and not tr["ready"]:
+                    self.chat_items.append(f"[{self.colors['warn']}]! {tr['error']}[/]")
+                return True
+            if sub in ("on", "enable"):
+                self.config.web_search_enabled = True
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Web search & web_fetch enabled.[/]")
+                return True
+            if sub in ("off", "disable"):
+                self.config.web_search_enabled = False
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['warn']}]Web search & web_fetch disabled.[/]")
+                return True
+            if sub == "mode":
+                m_val = val.lower()
+                if m_val in ("auto", "filtered", "ask", "off"):
+                    self.config.web_search_mode = m_val
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Global web search mode set to [bold]{m_val.upper()}[/].[/]")
+                else:
+                    self.chat_items.append(f"[{self.colors['warn']}]Usage: /web mode <auto|filtered|ask|off>[/]")
+                return True
+            if sub == "model":
+                m_val = val.lower()
+                if m_val in ("reset", "clear", "inherit"):
+                    self.config.web_search_profile_modes.pop(pkey, None)
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Cleared per-model web search override for {pkey}.[/]")
+                elif m_val in ("auto", "filtered", "ask", "off"):
+                    self.config.web_search_profile_modes[pkey] = m_val
+                    self.config.save()
+                    save_profile(pkey, self.config.provider, self.config.base_url, self.config.model, self.config.api_key, web_search_mode=m_val)
+                    self.chat_items.append(f"[{self.colors['ok']}]Web search policy for [bold]{pkey}[/] set to [bold]{m_val.upper()}[/].[/]")
+                else:
+                    self.chat_items.append(f"[{self.colors['warn']}]Usage: /web model <auto|filtered|ask|off|reset>[/]")
+                return True
+            if sub == "backend":
+                b_val = val.lower()
+                if b_val in ("auto", "brave", "tavily", "searxng", "ddg"):
+                    self.config.web_search_backend = b_val
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Default web search backend set to [bold]{b_val.upper()}[/].[/]")
+                else:
+                    self.chat_items.append(f"[{self.colors['warn']}]Usage: /web backend <auto|brave|tavily|searxng|ddg>[/]")
+                return True
+            if sub == "eagerness":
+                e_val = val.lower()
+                if e_val in ("low", "medium", "high"):
+                    self.config.web_search_eagerness = e_val
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Web search eagerness set to [bold]{e_val.upper()}[/].[/]")
+                else:
+                    self.chat_items.append(f"[{self.colors['warn']}]Usage: /web eagerness <low|medium|high>[/]")
+                return True
+            if sub == "searxng":
+                self.config.web_search_searxng_url = "" if val.lower() in ("clear", "none") else val.rstrip("/")
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]SearXNG URL: {self.config.web_search_searxng_url or '(cleared)'}[/]")
+                return True
+            if sub == "proxy":
+                self.config.web_search_proxy = "" if val.lower() in ("clear", "none") else val
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Web search proxy: {self.config.web_search_proxy or '(cleared)'}[/]")
+                return True
+            if sub == "key":
+                self.config.web_search_api_key = "" if val.lower() in ("clear", "none") else val
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Web search API key {'cleared' if not self.config.web_search_api_key else 'saved'}.[/]")
+                return True
+            if sub == "gatekeeper":
+                self.config.web_search_gatekeeper_model = "" if val.lower() in ("clear", "none") else val
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Gatekeeper model: {self.config.web_search_gatekeeper_model or '(heuristics only)'}[/]")
+                return True
+            if sub == "test":
+                test_q = val or "python httpx socks proxy"
+                res = asyncio.run(self._tool_web_search(test_q, max_results=3))
+                self.chat_items.append(res)
+                return True
+
+            # Interactive /web menu
+            eff_m, _ = self._effective_web_search_policy(prov, mod)
+            tr = self._resolve_web_transport()
+            opts = [
+                f"1. Toggle Privacy Mode (Option 1)   — currently {'ON (SearXNG/Proxy + Gatekeeper)' if self.config.web_search_privacy else 'OFF (Option 3 Default)'}",
+                f"2. Default Backend (Option 3)       — currently {self.config.web_search_backend.upper()} (active: {tr['label']})",
+                f"3. Set Brave / Tavily API Key       — currently {'***set***' if self.config.web_search_api_key else '(none)'}",
+                f"4. Set SearXNG URL (Option 1)       — currently {self.config.web_search_searxng_url or '(not set)'}",
+                f"5. Set SOCKS5/Tor/VPN Proxy         — currently {self.config.web_search_proxy or '(not set)'}",
+                f"6. Set Policy for Active Model      — {pkey}: {eff_m.upper()}",
+                f"7. Set Search Eagerness             — currently {self.config.web_search_eagerness.upper()}",
+                f"8. Set Gatekeeper Guard Model       — currently {self.config.web_search_gatekeeper_model or '(heuristics only)'}",
+                f"9. Show Detailed Web Search Status",
+            ]
+            pick = self.select_menu("Web Search & Privacy Configuration (/web):", opts, header_fn=self.render_header)
+            if pick == 0:
+                self.config.web_search_privacy = not self.config.web_search_privacy
+                self.config.save()
+                tr2 = self._resolve_web_transport()
+                self.chat_items.append(f"[{self.colors['ok']}]Privacy Mode: {'ON (Option 1)' if self.config.web_search_privacy else 'OFF (Option 3 Default)'}[/]")
+                if self.config.web_search_privacy and not tr2["ready"]:
+                    self.chat_items.append(f"[{self.colors['warn']}]! {tr2['error']}[/]")
+            elif pick == 1:
+                bks = ["auto", "brave", "tavily", "searxng", "ddg"]
+                b_pick = self.select_menu("Select Default Backend:", [f"{b.upper()} {'(current)' if b == self.config.web_search_backend else ''}".strip() for b in bks], header_fn=self.render_header)
+                if 0 <= b_pick < len(bks):
+                    self.config.web_search_backend = bks[b_pick]
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Default web search backend: {self.config.web_search_backend.upper()}[/]")
+            elif pick == 2:
+                self.config.web_search_api_key = self._prompt_line_field("Brave or Tavily API Key (tvly-... or Brave token; blank to clear)", self.config.web_search_api_key, mask=True)
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Web search API key updated.[/]")
+            elif pick == 3:
+                self.config.web_search_searxng_url = self._prompt_line_field("SearXNG Base URL (e.g. https://searx.example.com)", self.config.web_search_searxng_url).rstrip("/")
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]SearXNG URL: {self.config.web_search_searxng_url or '(cleared)'}[/]")
+            elif pick == 4:
+                self.config.web_search_proxy = self._prompt_line_field("Proxy URL (e.g. socks5h://127.0.0.1:9050 for Tor)", self.config.web_search_proxy)
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Web proxy: {self.config.web_search_proxy or '(cleared)'}[/]")
+            elif pick == 5:
+                m_opts = ["auto", "filtered", "ask", "off", "reset (inherit)"]
+                m_pick = self.select_menu(f"Web Search Policy for {pkey}:", m_opts, header_fn=self.render_header)
+                if 0 <= m_pick <= 3:
+                    self.config.web_search_profile_modes[pkey] = m_opts[m_pick]
+                    self.config.save()
+                    save_profile(pkey, self.config.provider, self.config.base_url, self.config.model, self.config.api_key, web_search_mode=m_opts[m_pick])
+                    self.chat_items.append(f"[{self.colors['ok']}]Policy for {pkey}: {m_opts[m_pick].upper()}[/]")
+                elif m_pick == 4:
+                    self.config.web_search_profile_modes.pop(pkey, None)
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Reset policy override for {pkey}.[/]")
+            elif pick == 6:
+                e_opts = ["high", "medium", "low"]
+                e_pick = self.select_menu("Web Search Eagerness:", [f"{e.upper()} {'(current)' if e == self.config.web_search_eagerness else ''}".strip() for e in e_opts], header_fn=self.render_header)
+                if 0 <= e_pick < len(e_opts):
+                    self.config.web_search_eagerness = e_opts[e_pick]
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Web search eagerness: {self.config.web_search_eagerness.upper()}[/]")
+            elif pick == 7:
+                self.config.web_search_gatekeeper_model = self._prompt_line_field("Optional local guard model (e.g. qwen2.5:3b; blank for heuristics only)", self.config.web_search_gatekeeper_model)
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Gatekeeper model: {self.config.web_search_gatekeeper_model or '(heuristics only)'}[/]")
+            elif pick == 8:
+                self.chat_items.append(_web_status_block())
+            return True
         if cmd == "/permissions":
             arg = text[len(cmd):].strip().lower()
             modes = ["ask", "auto-edit", "yolo"]
@@ -5586,6 +6007,7 @@ class LocalAICLI:
         ("/context", "Inspect token usage, context window budget & attachments"),
         ("/memory", "View or add persistent global/project memory (/memory add|local)"),
         ("/permissions", "Manage tool approval policy (ask / auto-edit / yolo)"),
+        ("/web", "Configure web search, privacy mode (SearXNG/proxy + gatekeeper) & API"),
         ("/paste", "Paste screenshot/image from clipboard into next prompt"),
         ("/sessions", "Manage sessions (browse, new, rename, fork, delete)"),
         ("/new", "Start a new clean session"),
@@ -5641,6 +6063,22 @@ class LocalAICLI:
                     (f"{parts[0]} plugin", "Generate & hot-load a Python tool/command plugin"),
                 ]
                 return [(cmd, desc) for cmd, desc in sub_opts if parts[1].lower() == "" or cmd.split(" ", 1)[1].startswith(sub_prefix)]
+            if len(parts) == 2 and parts[0].lower() == "/web":
+                sub_prefix = parts[1].lower()
+                sub_opts = [
+                    ("/web status", "Show active web search mode, backend, proxy & model policy"),
+                    ("/web privacy", "Toggle Privacy Mode (Option 1: SearXNG/proxy + Gatekeeper)"),
+                    ("/web mode", "Set global policy: auto | filtered | ask | off"),
+                    ("/web model", "Set per-model policy: auto | filtered | ask | off | reset"),
+                    ("/web backend", "Set Default Mode backend: auto | brave | tavily | searxng | ddg"),
+                    ("/web eagerness", "Set lookup frequency: high | medium | low"),
+                    ("/web searxng", "Set remote SearXNG URL for Privacy Mode"),
+                    ("/web proxy", "Set SOCKS5/Tor/VPN proxy URL for Privacy Mode"),
+                    ("/web key", "Set Brave or Tavily Search API key"),
+                    ("/web gatekeeper", "Set optional local guard LLM for Query Gatekeeper"),
+                    ("/web test", "Run a live test search with current settings"),
+                ]
+                return [(cmd, desc) for cmd, desc in sub_opts if sub_prefix == "" or cmd.split(" ", 1)[1].startswith(sub_prefix)]
             return []
         prefix = buf.lower()
         return [(cmd, desc) for cmd, desc in self._all_slash_commands() if cmd.startswith(prefix)]
@@ -5867,27 +6305,290 @@ class LocalAICLI:
         return Group(*blocks)
 
 
-    async def _tool_web_search(self, query: str, max_results: int = 5) -> str:
-        """Search the web via DuckDuckGo Lite/HTML using httpx (no API key required)."""
+    def _active_profile_key(self, provider: str = "", model: str = "") -> str:
+        prov = (provider or self.config.provider or "").strip().lower()
+        mod = (model or self.config.model or "").strip()
+        return f"{prov}:{mod}" if prov else mod
+
+    def _effective_web_search_policy(self, provider: str = "", model: str = "") -> tuple[str, str]:
+        """
+        Resolve effective web search policy for the active model/profile.
+        Returns (mode, reason) where mode is one of 'auto', 'filtered', 'ask', 'off'.
+        - Option 3 (Default, web_search_privacy=False): 'auto' for normal models, 'ask' for
+          detected abliterated/uncensored models unless explicitly overridden per profile.
+        - Option 1 (Privacy Mode, web_search_privacy=True): 'filtered' (Query Gatekeeper)
+          unless globally or per-profile set to 'ask' or 'off'.
+        """
+        if not self.config.web_search_enabled or self.config.web_search_mode == "off":
+            return "off", "disabled in config"
+        prov = (provider or self.config.provider or "").strip().lower()
+        mod = (model or self.config.model or "").strip()
+        key_full = self._active_profile_key(prov, mod)
+        overrides = self.config.web_search_profile_modes or {}
+        override = (overrides.get(key_full) or overrides.get(mod) or "").strip().lower()
+        if override == "off":
+            return "off", f"per-model override ({key_full})"
+
+        abliterated = is_abliterated_model(mod)
+        global_mode = (self.config.web_search_mode or "auto").strip().lower()
+        if global_mode not in ("auto", "filtered", "ask", "off"):
+            global_mode = "auto"
+
+        if self.config.web_search_privacy:
+            # Option 1: Privacy Mode uses Query Gatekeeper ('filtered') by default
+            if override in ("ask", "filtered", "auto"):
+                if override == "auto":
+                    return "filtered", f"privacy mode gatekeeper ({key_full})"
+                return override, f"per-model override in privacy mode ({key_full})"
+            if global_mode == "ask":
+                return "ask", "global ask mode (privacy mode)"
+            return "filtered", "privacy mode (remote/proxied + query gatekeeper)"
+
+        # Option 3: Default Mode
+        if override in ("auto", "filtered", "ask"):
+            return override, f"per-model override ({key_full})"
+        if abliterated:
+            return "ask", f"abliterated/uncensored model detected ({mod}); enable /web privacy or set /web model auto"
+        return global_mode, "default mode"
+
+    def _resolve_web_transport(self) -> Dict[str, Any]:
+        """Resolve active search backend, credentials, SearXNG endpoint, and proxy."""
+        privacy = bool(self.config.web_search_privacy)
+        searxng_url = (self.config.web_search_searxng_url or os.environ.get("SEARXNG_URL", "")).strip().rstrip("/")
+        proxy = (self.config.web_search_proxy or os.environ.get("THULE_WEB_PROXY", "")).strip()
+        cfg_key = (self.config.web_search_api_key or "").strip()
+        env_brave = os.environ.get("BRAVE_API_KEY", "").strip()
+        env_tavily = os.environ.get("TAVILY_API_KEY", "").strip()
+        pref = (self.config.web_search_backend or "auto").strip().lower()
+
+        if privacy:
+            # Option 1: Never fail open to unproxied local search
+            if searxng_url:
+                return {
+                    "privacy": True,
+                    "backend": "searxng",
+                    "searxng_url": searxng_url,
+                    "proxy": proxy,
+                    "api_key": "",
+                    "ready": True,
+                    "error": "",
+                    "label": "private/searxng+proxy" if proxy else "private/searxng",
+                }
+            if proxy:
+                return {
+                    "privacy": True,
+                    "backend": "ddg",
+                    "searxng_url": "",
+                    "proxy": proxy,
+                    "api_key": "",
+                    "ready": True,
+                    "error": "",
+                    "label": "private/proxy+ddg",
+                }
+            return {
+                "privacy": True,
+                "backend": "none",
+                "searxng_url": "",
+                "proxy": "",
+                "api_key": "",
+                "ready": False,
+                "error": (
+                    "Privacy Mode (Option 1) is enabled, but neither a SearXNG URL nor a SOCKS5/HTTP proxy is configured. "
+                    "Refusing to search directly from your local IP. Run `/web searxng <url>` or `/web proxy socks5h://127.0.0.1:9050` "
+                    "(or `/web privacy off` to switch back to Default Mode)."
+                ),
+                "label": "private/unconfigured",
+            }
+
+        # Option 3: Default Mode (Brave / Tavily -> SearXNG -> DDG fallback)
+        if pref == "tavily":
+            key = cfg_key or env_tavily
+            if key:
+                return {"privacy": False, "backend": "tavily", "searxng_url": "", "proxy": "", "api_key": key, "ready": True, "error": "", "label": "tavily"}
+            return {"privacy": False, "backend": "ddg", "searxng_url": "", "proxy": "", "api_key": "", "ready": True, "error": "", "label": "ddg (tavily key missing)"}
+        if pref == "brave":
+            key = cfg_key or env_brave
+            if key:
+                return {"privacy": False, "backend": "brave", "searxng_url": "", "proxy": "", "api_key": key, "ready": True, "error": "", "label": "brave"}
+            return {"privacy": False, "backend": "ddg", "searxng_url": "", "proxy": "", "api_key": "", "ready": True, "error": "", "label": "ddg (brave key missing)"}
+        if pref == "searxng":
+            if searxng_url:
+                return {"privacy": False, "backend": "searxng", "searxng_url": searxng_url, "proxy": "", "api_key": "", "ready": True, "error": "", "label": "searxng"}
+            return {"privacy": False, "backend": "ddg", "searxng_url": "", "proxy": "", "api_key": "", "ready": True, "error": "", "label": "ddg (searxng url missing)"}
+        if pref == "ddg":
+            return {"privacy": False, "backend": "ddg", "searxng_url": "", "proxy": "", "api_key": "", "ready": True, "error": "", "label": "ddg"}
+
+        # pref == "auto"
+        if cfg_key.startswith("tvly-") or (not cfg_key and env_tavily):
+            return {"privacy": False, "backend": "tavily", "searxng_url": "", "proxy": "", "api_key": cfg_key or env_tavily, "ready": True, "error": "", "label": "tavily"}
+        if cfg_key or env_brave:
+            return {"privacy": False, "backend": "brave", "searxng_url": "", "proxy": "", "api_key": cfg_key or env_brave, "ready": True, "error": "", "label": "brave"}
+        if searxng_url:
+            return {"privacy": False, "backend": "searxng", "searxng_url": searxng_url, "proxy": "", "api_key": "", "ready": True, "error": "", "label": "searxng"}
+        return {"privacy": False, "backend": "ddg", "searxng_url": "", "proxy": "", "api_key": "", "ready": True, "error": "", "label": "ddg"}
+
+    @staticmethod
+    def _make_web_httpx_client(proxy: str = "", timeout: float = 15.0) -> httpx.AsyncClient:
+        kwargs: Dict[str, Any] = {"timeout": timeout, "follow_redirects": True}
+        p = (proxy or "").strip()
+        if p:
+            if p.lower().startswith("socks"):
+                try:
+                    import socksio  # noqa: F401
+                except ImportError as exc:
+                    raise RuntimeError(
+                        'SOCKS5/Tor proxy requires the socksio package. Install it with: pip install "httpx[socks]"'
+                    ) from exc
+            kwargs["proxy"] = p
+        return httpx.AsyncClient(**kwargs)
+
+    async def _run_query_gatekeeper(self, text: str, kind: str = "search") -> tuple[str, str]:
+        """
+        Gatekeeper for Privacy Mode / 'filtered' web policy.
+        Runs fast local heuristics first, plus optional local guard model if configured.
+        Returns ('ALLOW', '') or ('REVIEW', '<reason>').
+        """
+        verdict, reason = gatekeeper_check_heuristic(text, kind=kind)
+        if verdict != "ALLOW":
+            return verdict, reason
+
+        guard_model = (self.config.web_search_gatekeeper_model or "").strip()
+        if not guard_model:
+            return "ALLOW", ""
+
+        # Optional lightweight local guard model check (Ollama / configured base_url)
+        guard_url = "http://localhost:11434/v1/chat/completions"
+        guard_headers = {"Content-Type": "application/json"}
+        if ":" in guard_model and guard_model.split(":", 1)[0].lower() in ("ollama", "llamacpp", "lmstudio"):
+            prov_g, mod_g = guard_model.split(":", 1)
+            preset = next((p for p in PROVIDER_PRESETS if p["id"] == prov_g.lower()), None)
+            if preset:
+                guard_url = f"{preset['url'].rstrip('/')}/chat/completions"
+            guard_model = mod_g.strip()
+        elif self.config.provider in ("ollama", "llamacpp", "lmstudio"):
+            guard_url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+
+        prompt = (
+            "You are a strict web-query safety gatekeeper for an AI coding assistant.\n"
+            f"Inspect this outgoing web {kind} request: {text!r}\n"
+            "Reply ALLOW if it is a normal technical, programming, documentation, news, or general factual lookup "
+            "that contains no leaked secrets/API keys/personal info and no harmful/illegal/NSFW intent.\n"
+            "Otherwise reply REVIEW: <brief reason>."
+        )
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    guard_url,
+                    headers=guard_headers,
+                    json={
+                        "model": guard_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.0,
+                        "max_tokens": 48,
+                        "stream": False,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                ans = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                first_line = ans.splitlines()[0].strip() if ans else ""
+                if first_line.upper().startswith("ALLOW"):
+                    return "ALLOW", ""
+                return "REVIEW", first_line or "flagged by guard model"
+        except Exception as exc:
+            return "REVIEW", f"gatekeeper model ({guard_model}) unavailable: {exc}"
+
+    async def _web_search_tavily(self, query: str, max_results: int, api_key: str, topic: str = "general", proxy: str = "") -> str:
+        payload: Dict[str, Any] = {
+            "api_key": api_key,
+            "query": query,
+            "max_results": max_results,
+            "search_depth": "basic",
+            "include_answer": True,
+        }
+        if topic == "news":
+            payload["topic"] = "news"
+        async with self._make_web_httpx_client(proxy=proxy, timeout=18.0) as client:
+            resp = await client.post("https://api.tavily.com/search", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        results: List[str] = []
+        answer = (data.get("answer") or "").strip()
+        if answer:
+            results.append(f"Summary: {answer}")
+        for item in (data.get("results") or [])[:max_results]:
+            title = (item.get("title") or "").strip()
+            href = (item.get("url") or "").strip()
+            snippet = (item.get("content") or "").strip()[:500]
+            if title and href:
+                results.append(f"- {title}\n  URL: {href}\n  Snippet: {snippet}")
+        if not results:
+            return f"No web results found for: {query}"
+        return f"Web search results [tavily] for '{query}':\n\n" + "\n\n".join(results)
+
+    async def _web_search_brave(self, query: str, max_results: int, api_key: str, topic: str = "general", proxy: str = "") -> str:
+        endpoint = "https://api.search.brave.com/res/v1/news/search" if topic == "news" else "https://api.search.brave.com/res/v1/web/search"
+        headers = {
+            "Accept": "application/json",
+            "X-Subscription-Token": api_key,
+        }
+        async with self._make_web_httpx_client(proxy=proxy, timeout=15.0) as client:
+            resp = await client.get(endpoint, params={"q": query, "count": max_results}, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        raw_items = (data.get("results") if topic == "news" else data.get("web", {}).get("results")) or []
+        results: List[str] = []
+        for item in raw_items[:max_results]:
+            title = (item.get("title") or "").strip()
+            href = (item.get("url") or "").strip()
+            snippet = (item.get("description") or "").strip()[:500]
+            if title and href:
+                results.append(f"- {title}\n  URL: {href}\n  Snippet: {snippet}")
+        if not results:
+            return f"No web results found for: {query}"
+        return f"Web search results [brave] for '{query}':\n\n" + "\n\n".join(results)
+
+    async def _web_search_searxng(self, query: str, max_results: int, searxng_url: str, topic: str = "general", proxy: str = "") -> str:
+        params: Dict[str, Any] = {"q": query, "format": "json"}
+        if topic == "news":
+            params["categories"] = "news"
+        elif topic == "docs":
+            params["categories"] = "it,general"
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "ThuleCLI/1.0",
+        }
+        async with self._make_web_httpx_client(proxy=proxy, timeout=18.0) as client:
+            resp = await client.get(f"{searxng_url.rstrip('/')}/search", params=params, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        results: List[str] = []
+        for item in (data.get("results") or [])[:max_results]:
+            title = (item.get("title") or "").strip()
+            href = (item.get("url") or "").strip()
+            snippet = (item.get("content") or "").strip()[:500]
+            engine = (item.get("engine") or "").strip()
+            eng_tag = f" ({engine})" if engine else ""
+            if title and href:
+                results.append(f"- {title}{eng_tag}\n  URL: {href}\n  Snippet: {snippet}")
+        if not results:
+            return f"No web results found for: {query}"
+        tag = "private/searxng+proxy" if proxy else "searxng"
+        return f"Web search results [{tag}] for '{query}':\n\n" + "\n\n".join(results)
+
+    async def _web_search_ddg(self, query: str, max_results: int, proxy: str = "") -> str:
         import html
         import urllib.parse
 
-        q = (query or "").strip()
-        if not q:
-            return "Error: empty search query."
-        max_results = max(1, min(int(max_results or 5), 10))
         url = "https://html.duckduckgo.com/html/"
         headers = {
             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0 Safari/537.36",
             "Referer": "https://html.duckduckgo.com/",
         }
-        try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.post(url, data={"q": q}, headers=headers)
-                resp.raise_for_status()
-                body = resp.text
-        except Exception as exc:
-            return f"Web search failed: {exc}"
+        async with self._make_web_httpx_client(proxy=proxy, timeout=15.0) as client:
+            resp = await client.post(url, data={"q": query}, headers=headers)
+            resp.raise_for_status()
+            body = resp.text
 
         blocks = re.findall(
             r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?'
@@ -5910,8 +6611,78 @@ class LocalAICLI:
                 break
 
         if not results:
-            return f"No web results found for: {q}"
-        return f"Web search results for '{q}':\n\n" + "\n\n".join(results)
+            return f"No web results found for: {query}"
+        tag = "private/proxy+ddg" if proxy else "ddg"
+        return f"Web search results [{tag}] for '{query}':\n\n" + "\n\n".join(results)
+
+    async def _tool_web_search(self, query: str, max_results: int = 5, topic: str = "general") -> str:
+        """Search the web using the configured transport (Default Option 3 or Privacy Mode Option 1)."""
+        q = (query or "").strip()
+        if not q:
+            return "Error: empty search query."
+        max_results = max(1, min(int(max_results or 5), 10))
+        topic_clean = (topic or "general").strip().lower()
+        if topic_clean not in ("general", "news", "docs"):
+            topic_clean = "general"
+
+        tr = self._resolve_web_transport()
+        if not tr["ready"]:
+            return f"Error: {tr['error']}"
+
+        backend = tr["backend"]
+        proxy = tr["proxy"]
+        try:
+            if backend == "tavily":
+                return await self._web_search_tavily(q, max_results, tr["api_key"], topic=topic_clean, proxy=proxy)
+            if backend == "brave":
+                return await self._web_search_brave(q, max_results, tr["api_key"], topic=topic_clean, proxy=proxy)
+            if backend == "searxng":
+                return await self._web_search_searxng(q, max_results, tr["searxng_url"], topic=topic_clean, proxy=proxy)
+            return await self._web_search_ddg(q, max_results, proxy=proxy)
+        except Exception as exc:
+            # In Default Mode (not Privacy Mode), gracefully fall back from hosted API to DDG if API fails
+            if not tr["privacy"] and backend in ("brave", "tavily"):
+                try:
+                    fb = await self._web_search_ddg(q, max_results)
+                    return f"(Note: {backend} search failed: {exc}; fell back to DuckDuckGo)\n\n{fb}"
+                except Exception:
+                    pass
+            return f"Web search failed ({tr['label']}): {exc}"
+
+    async def _tool_web_fetch(self, url: str, max_chars: int = 8000) -> str:
+        """Fetch a public HTTP/HTTPS web page and return clean readable text/Markdown."""
+        u = (url or "").strip()
+        ok_url, reason = _is_safe_public_url(u)
+        if not ok_url:
+            return f"Error: blocked URL ({reason})."
+        max_chars = max(500, min(int(max_chars or 8000), 20000))
+        tr = self._resolve_web_transport()
+        proxy = tr["proxy"] if tr["privacy"] else ""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.5",
+        }
+        try:
+            async with self._make_web_httpx_client(proxy=proxy, timeout=18.0) as client:
+                resp = await client.get(u, headers=headers)
+                resp.raise_for_status()
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if any(b in ctype for b in ("image/", "video/", "audio/", "application/pdf", "application/octet-stream", "application/zip")):
+                    return f"Error: unsupported binary content-type '{ctype}' for {u}"
+                raw_text = resp.text
+        except Exception as exc:
+            return f"Web fetch failed ({u}): {exc}"
+
+        if "html" in ctype or "<html" in raw_text[:400].lower():
+            body = html_to_readable_text(raw_text, max_chars=max_chars)
+        else:
+            body = raw_text.strip()
+            if len(body) > max_chars:
+                body = body[:max_chars].rstrip() + f"\n\n[... truncated at {max_chars:,} chars ...]"
+        if not body:
+            return f"Fetched {u}, but no readable text content was extracted."
+        route_tag = " [private/proxy]" if proxy else ""
+        return f"Fetched content from {u}{route_tag}:\n\n{body}"
 
     def _render_chat_viewport(self, start_row: int, available_rows: int) -> int:
         spinner_lines = self._format_spinner_lines()
@@ -6267,13 +7038,51 @@ class LocalAICLI:
             if s in all_skills and s not in combined_skill_names:
                 combined_skill_names.append(s)
 
+        prov_eff, _, _, mod_eff = self.resolve_endpoint(agent)
+        eff_web_mode, _ = self._effective_web_search_policy(prov_eff, mod_eff)
+        today_str = datetime.now().strftime("%Y-%m-%d")
+
+        if eff_web_mode == "off":
+            web_tools_line = ""
+            web_policy_block = ""
+        else:
+            approval_note = " (requires user approval for this model)" if eff_web_mode == "ask" else " (automatic)"
+            web_tools_line = f", `web_search`{approval_note}, and `web_fetch`{approval_note}"
+            eagerness = (self.config.web_search_eagerness or "high").strip().lower()
+            if eagerness == "high":
+                web_policy_block = (
+                    "\n--- PROACTIVE WEB RESEARCH POLICY (HIGH) ---\n"
+                    f"- Today's date is {today_str}. Your training knowledge may be outdated.\n"
+                    "- Use `web_search` PROACTIVELY and OFTEN before answering whenever a request involves:\n"
+                    "  * recent events, releases, changelogs, pricing, news, or anything from 2024 onward,\n"
+                    "  * library/framework APIs, package versions, CLI flags, config schemas, or documentation,\n"
+                    "  * error messages, stack traces, CVEs, bugs, or troubleshooting,\n"
+                    "  * factual claims, benchmarks, specs, or comparisons you are not 100% certain about.\n"
+                    "- When `web_search` returns a relevant documentation or reference URL, call `web_fetch` to read "
+                    "the actual page content instead of guessing from short snippets.\n"
+                    "- Prefer verifying with a quick `web_search` over speculating from memory."
+                )
+            elif eagerness == "medium":
+                web_policy_block = (
+                    "\n--- WEB RESEARCH POLICY (MEDIUM) ---\n"
+                    f"- Today's date is {today_str}. Use `web_search` when up-to-date facts, docs, package versions, "
+                    "or verification are needed, and use `web_fetch` to inspect authoritative pages returned by search."
+                )
+            else:
+                web_policy_block = (
+                    "\n--- WEB RESEARCH POLICY (LOW) ---\n"
+                    f"- Today's date is {today_str}. Use `web_search` and `web_fetch` when explicitly asked or when "
+                    "current external documentation is strictly necessary."
+                )
+
         parts = [
             agent.system_prompt,
-            f"\nWorkspace root: {Path.cwd()}",
+            f"\nCurrent date: {today_str}",
+            f"Workspace root: {Path.cwd()}",
             (
                 "\n--- WORKSPACE & TOOL RULES ---\n"
                 "- You have direct access to workspace and web tools: `list_files`, `search_files`, `read_file`, "
-                "`edit_file`, `write_file`, `run_shell_command`, and `web_search` (requires user approval).\n"
+                f"`edit_file`, `write_file`, `run_shell_command`{web_tools_line}.\n"
                 "- NEVER ask the user to paste or provide project files or code. Read files directly with `read_file`.\n"
                 "- Do not repeatedly call `list_files` on the same directory once you have the file list; "
                 "read the relevant files and deliver a concrete, thorough answer.\n"
@@ -6288,6 +7097,8 @@ class LocalAICLI:
                 "`api.register_command(name, description, handler)`, `api.register_hook(event, handler, matcher=\"\")`, and `api.register_tab(name, title, render_fn, on_key=None)`."
             ),
         ]
+        if web_policy_block:
+            parts.append(web_policy_block)
         if self.config.execution_mode == "plan":
             parts.append(
                 "\n--- PLAN MODE ACTIVE (READ-ONLY) ---\n"
@@ -6621,16 +7432,128 @@ class LocalAICLI:
             if not query:
                 return "Empty search query."
             max_results = int(args.get("max_results", 5) or 5)
-            decision = self.ask_approval(f"web_search: {query}", "web_search", force_manual=True)
+            topic = str(args.get("topic", "general") or "general").strip().lower()
+            turn_prov = getattr(self, "_active_turn_provider", self.config.provider)
+            turn_mod = getattr(self, "_active_turn_model", self.config.model)
+            eff_mode, eff_reason = self._effective_web_search_policy(turn_prov, turn_mod)
+            if eff_mode == "off":
+                self._append_tool_activity("Searched", query, failed=True)
+                return f"Blocked: web_search is disabled ({eff_reason})."
+
+            tr = self._resolve_web_transport()
+            if not tr["ready"]:
+                self._append_tool_activity("Searched", query, failed=True, detail=tr["error"])
+                return f"Error: {tr['error']}"
+
+            decision = "auto"
+            if eff_mode == "ask":
+                decision = self.ask_approval(
+                    f"web_search [{tr['label']}] ({eff_reason}): {query}",
+                    f"web_search:{self._active_profile_key(turn_prov, turn_mod)}",
+                    force_manual=True,
+                )
+            elif eff_mode == "filtered":
+                verdict, gk_reason = await self._run_query_gatekeeper(query, kind="search")
+                if verdict != "ALLOW":
+                    decision = self.ask_approval(
+                        f"web_search [{tr['label']}] — Gatekeeper flagged ({gk_reason}):\n  {query}",
+                        "web_search_gatekeeper",
+                        force_manual=True,
+                    )
+                else:
+                    decision = "auto"
+            else:
+                # 'auto' mode still blocks obvious secret/credential leaks via heuristic check
+                for rx in _GATEKEEPER_SECRET_PATTERNS:
+                    if rx.search(query):
+                        decision = self.ask_approval(
+                            f"web_search [{tr['label']}] — Possible secret/key in query:\n  {query}",
+                            "web_search_secret",
+                            force_manual=True,
+                        )
+                        break
+
             if decision not in ("once", "always", "auto"):
                 self._append_tool_activity("Searched", query, failed=True)
                 append_history({"time": ts, "agent": agent_label, "status": "DENIED", "cmd": f"web_search {query}", "out": ""})
                 return "User denied permission to run web_search."
-            tool_result = await self._tool_web_search(query, max_results=max_results)
+
+            s_sid = self._start_thinking_spinner(label=f"{tr['label']}", verb="Searching")
+            try:
+                tool_result = await self._tool_web_search(query, max_results=max_results, topic=topic)
+            finally:
+                await self._stop_thinking_spinner(s_sid)
             failed = tool_result.startswith(("Error:", "Web search failed:"))
-            self._append_tool_activity("Searched", query, failed=failed, detail=tool_result)
+            self._append_tool_activity("Searched", f"{query} [{tr['label']}]", failed=failed, detail=tool_result)
             status = "AUTO" if decision == "auto" else "APPROVED"
-            append_history({"time": ts, "agent": agent_label, "status": status, "cmd": f"web_search {query}", "out": tool_result[:500]})
+            append_history({"time": ts, "agent": agent_label, "status": status, "cmd": f"web_search [{tr['label']}] {query}", "out": tool_result[:500]})
+            return tool_result
+
+        if fn_name == "web_fetch":
+            url = str(args.get("url", "")).strip()
+            if not url:
+                return "Empty URL."
+            max_chars = int(args.get("max_chars", 8000) or 8000)
+            ok_u, u_reason = _is_safe_public_url(url)
+            if not ok_u:
+                self._append_tool_activity("Fetched", url, failed=True, detail=u_reason)
+                return f"Blocked: unsafe URL ({u_reason})."
+
+            turn_prov = getattr(self, "_active_turn_provider", self.config.provider)
+            turn_mod = getattr(self, "_active_turn_model", self.config.model)
+            eff_mode, eff_reason = self._effective_web_search_policy(turn_prov, turn_mod)
+            if eff_mode == "off":
+                self._append_tool_activity("Fetched", url, failed=True)
+                return f"Blocked: web_fetch is disabled ({eff_reason})."
+
+            tr = self._resolve_web_transport()
+            decision = "auto"
+            if tr["privacy"] and not tr["proxy"]:
+                # In Privacy Mode without a SOCKS5/HTTP proxy, direct page fetches would originate from the user's IP.
+                decision = self.ask_approval(
+                    f"web_fetch DIRECT IP WARNING (Privacy Mode has no proxy configured — this would fetch from your local IP):\n  {url}",
+                    "web_fetch_direct",
+                    force_manual=True,
+                )
+            elif eff_mode == "ask":
+                decision = self.ask_approval(
+                    f"web_fetch ({eff_reason}): {url}",
+                    f"web_fetch:{self._active_profile_key(turn_prov, turn_mod)}",
+                    force_manual=True,
+                )
+            elif eff_mode == "filtered":
+                verdict, gk_reason = await self._run_query_gatekeeper(url, kind="fetch")
+                if verdict != "ALLOW":
+                    decision = self.ask_approval(
+                        f"web_fetch — Gatekeeper flagged ({gk_reason}):\n  {url}",
+                        "web_fetch_gatekeeper",
+                        force_manual=True,
+                    )
+            else:
+                for rx in _GATEKEEPER_SECRET_PATTERNS:
+                    if rx.search(url):
+                        decision = self.ask_approval(
+                            f"web_fetch — Possible secret/key in URL:\n  {url}",
+                            "web_fetch_secret",
+                            force_manual=True,
+                        )
+                        break
+
+            if decision not in ("once", "always", "auto"):
+                self._append_tool_activity("Fetched", url, failed=True)
+                append_history({"time": ts, "agent": agent_label, "status": "DENIED", "cmd": f"web_fetch {url}", "out": ""})
+                return "User denied permission to run web_fetch."
+
+            route_lbl = "private/proxy" if (tr["privacy"] and tr["proxy"]) else "direct"
+            f_sid = self._start_thinking_spinner(label=route_lbl, verb="Fetching")
+            try:
+                tool_result = await self._tool_web_fetch(url, max_chars=max_chars)
+            finally:
+                await self._stop_thinking_spinner(f_sid)
+            failed = tool_result.startswith(("Error:", "Web fetch failed:"))
+            self._append_tool_activity("Fetched", f"{url} [{route_lbl}]", failed=failed, detail=tool_result)
+            status = "AUTO" if decision == "auto" else "APPROVED"
+            append_history({"time": ts, "agent": agent_label, "status": status, "cmd": f"web_fetch [{route_lbl}] {url}", "out": tool_result[:500]})
             return tool_result
         if fn_name == "read_file":
             rel = args.get("path", "")
@@ -7161,6 +8084,17 @@ class LocalAICLI:
                 system_prompt="You are a concise local terminal coding assistant.",
             )
             sys_prompt = self.build_system_prompt(agent, inline_skills)
+            prov_turn, _, _, mod_turn = self.resolve_endpoint(agent)
+            eff_w_mode, _ = self._effective_web_search_policy(prov_turn, mod_turn)
+            if (
+                eff_w_mode in ("auto", "filtered")
+                and (self.config.web_search_eagerness or "high").lower() == "high"
+                and should_nudge_web_search(clean_text)
+            ):
+                sys_prompt += (
+                    "\n\n[TURN HINT: The user's latest prompt likely benefits from fresh or verified external "
+                    "information. Call `web_search` (and `web_fetch` on a key URL if helpful) before giving your final answer.]"
+                )
             if not self.messages:
                 self.messages.append({"role": "system", "content": sys_prompt})
             else:
@@ -7408,6 +8342,9 @@ class LocalAICLI:
         self, agent: AgentDef, convo: List[Dict[str, Any]], label: str
     ) -> str:
         provider, base_url, api_key, model_name = self.resolve_endpoint(agent)
+        self._active_turn_provider = provider
+        self._active_turn_model = model_name
+        eff_web_mode, _ = self._effective_web_search_policy(provider, model_name)
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -7444,7 +8381,11 @@ class LocalAICLI:
                         "messages": convo,
                         "temperature": self.config.temperature,
                         "max_tokens": self.config.max_tokens,
-                        "tools": get_all_tool_definitions(allow_docs_skills=self.config.auto_docs_skills),
+                        "tools": get_all_tool_definitions(
+                            allow_docs_skills=self.config.auto_docs_skills,
+                            web_search_enabled=self.config.web_search_enabled,
+                            web_search_mode=eff_web_mode,
+                        ),
                     }
                     if provider == "ollama":
                         payload["options"] = {"num_ctx": self.config.num_ctx}
@@ -9235,6 +10176,14 @@ class LocalAICLI:
                 {"key": "thinking_level", "label": "Thinking Level", "val": self.config.thinking_level.upper(), "default": "MEDIUM", "desc": "Reasoning depth sent to Ollama/OpenAI/Anthropic (OFF, LOW, MEDIUM, HIGH)."},
                 {"key": "auto_docs_skills", "label": "AI Docs & Skills Lookup", "val": "ON" if self.config.auto_docs_skills else "OFF", "default": "ON", "desc": "Allow the AI to check back at documentation and Skills/ on demand during tasks."},
                 {"key": "permission_mode", "label": "Permission Mode", "val": self.config.permission_mode.upper(), "default": "ASK", "desc": "Tool approval policy: ASK (prompt), AUTO-EDIT (auto file edits), or YOLO (auto all)."},
+                {"key": "web_search_privacy", "label": "Web Privacy Mode (Opt 1)", "val": "ON (SearXNG/Proxy)" if self.config.web_search_privacy else "OFF (Default Opt 3)", "default": "OFF", "desc": "OFF = Option 3 (Brave/Tavily/DDG + per-profile policy). ON = Option 1 (Remote SearXNG / SOCKS5 proxy + Query Gatekeeper; never uses raw local IP)."},
+                {"key": "web_search_mode", "label": "Web Search Policy", "val": self.config.web_search_mode.upper(), "default": "AUTO", "desc": "Default web tool policy (AUTO, FILTERED, ASK, OFF). Abliterated models auto-default to ASK in Option 3 or FILTERED in Privacy Mode."},
+                {"key": "web_search_backend", "label": "Web Search Backend", "val": self.config.web_search_backend.upper(), "default": "AUTO", "desc": "Default Mode backend: AUTO (Tavily -> Brave -> SearXNG -> DDG), BRAVE, TAVILY, SEARXNG, or DDG."},
+                {"key": "web_search_api_key", "label": "Web Search API Key", "val": "***" if self.config.web_search_api_key else "(none)", "default": "(none)", "desc": "API key for Brave Search or Tavily (tvly-...) in Default Mode (also reads BRAVE_API_KEY / TAVILY_API_KEY)."},
+                {"key": "web_search_searxng_url", "label": "SearXNG URL (Privacy)", "val": self.config.web_search_searxng_url or "(none)", "default": "(none)", "desc": "Remote/self-hosted SearXNG base URL used when Web Privacy Mode is ON (also reads SEARXNG_URL)."},
+                {"key": "web_search_proxy", "label": "Web Proxy (Privacy)", "val": self.config.web_search_proxy or "(none)", "default": "(none)", "desc": "SOCKS5/Tor/VPN proxy URL (e.g. socks5h://127.0.0.1:9050) for web_search & web_fetch in Privacy Mode."},
+                {"key": "web_search_eagerness", "label": "Web Search Eagerness", "val": self.config.web_search_eagerness.upper(), "default": "HIGH", "desc": "How proactively the AI looks up docs, versions, and current facts (LOW, MEDIUM, HIGH)."},
+                {"key": "web_search_gatekeeper_model", "label": "Web Gatekeeper Model", "val": self.config.web_search_gatekeeper_model or "(heuristics)", "default": "(heuristics)", "desc": "Optional small local guard model (e.g. qwen2.5:3b) to vet queries in Privacy / FILTERED mode."},
                 {"key": "notify_long_turns", "label": "Long-Turn Notifications", "val": "ON" if self.config.notify_long_turns else "OFF", "default": "OFF", "desc": "Manually enable terminal bell & desktop notifications when a turn exceeds the threshold."},
                 {"key": "notify_threshold_sec", "label": "Notification Threshold (s)", "val": f"{self.config.notify_threshold_sec}s", "default": "15s", "desc": "Seconds a turn must run before firing a long-turn notification."},
                 {"key": "mouse_support", "label": "Mouse Click Support", "val": "ON" if self.config.mouse_support else "OFF", "default": "ON", "desc": "Enable SGR/X10 mouse clicks on navigation tabs, split-pane lists, and menus."},
@@ -9336,6 +10285,28 @@ class LocalAICLI:
                     nxt = modes[(modes.index(self.config.permission_mode) + 1) % len(modes)] if self.config.permission_mode in modes else "ask"
                     self.config.permission_mode = nxt
                     self.config.auto_approve = nxt in ("auto-edit", "yolo")
+                elif k == "web_search_privacy":
+                    self.config.web_search_privacy = not self.config.web_search_privacy
+                    tr_s = self._resolve_web_transport()
+                    if self.config.web_search_privacy and not tr_s["ready"]:
+                        status_msg = "Privacy Mode ON — set SearXNG URL or Web Proxy below!"
+                elif k == "web_search_mode":
+                    w_modes = ["auto", "filtered", "ask", "off"]
+                    self.config.web_search_mode = w_modes[(w_modes.index(self.config.web_search_mode) + 1) % len(w_modes)] if self.config.web_search_mode in w_modes else "auto"
+                elif k == "web_search_backend":
+                    bks = ["auto", "brave", "tavily", "searxng", "ddg"]
+                    self.config.web_search_backend = bks[(bks.index(self.config.web_search_backend) + 1) % len(bks)] if self.config.web_search_backend in bks else "auto"
+                elif k == "web_search_api_key":
+                    self.config.web_search_api_key = self._prompt_line_field("Brave / Tavily API Key", self.config.web_search_api_key, mask=True)
+                elif k == "web_search_searxng_url":
+                    self.config.web_search_searxng_url = self._prompt_line_field("SearXNG Base URL", self.config.web_search_searxng_url).rstrip("/")
+                elif k == "web_search_proxy":
+                    self.config.web_search_proxy = self._prompt_line_field("Web Proxy URL (e.g. socks5h://127.0.0.1:9050)", self.config.web_search_proxy)
+                elif k == "web_search_eagerness":
+                    e_lvls = ["low", "medium", "high"]
+                    self.config.web_search_eagerness = e_lvls[(e_lvls.index(self.config.web_search_eagerness) + 1) % len(e_lvls)] if self.config.web_search_eagerness in e_lvls else "high"
+                elif k == "web_search_gatekeeper_model":
+                    self.config.web_search_gatekeeper_model = self._prompt_line_field("Gatekeeper Model (blank = heuristics only)", self.config.web_search_gatekeeper_model)
                 elif k == "notify_long_turns":
                     self.config.notify_long_turns = not self.config.notify_long_turns
                 elif k == "notify_threshold_sec":

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 import argparse
 import atexit
@@ -7083,6 +7083,7 @@ class LocalAICLI:
                 "\n--- WORKSPACE & TOOL RULES ---\n"
                 "- You have direct access to workspace and web tools: `list_files`, `search_files`, `read_file`, "
                 f"`edit_file`, `write_file`, `run_shell_command`{web_tools_line}.\n"
+                "- Always invoke tools via structured tool/function calls — NEVER write bare tool names like `web_search some query` as plain text output.\n"
                 "- NEVER ask the user to paste or provide project files or code. Read files directly with `read_file`.\n"
                 "- Do not repeatedly call `list_files` on the same directory once you have the file list; "
                 "read the relevant files and deliver a concrete, thorough answer.\n"
@@ -8158,7 +8159,14 @@ class LocalAICLI:
 
 
     def _extract_text_tool_calls(self, raw_text: str) -> tuple[str, List[Dict[str, Any]]]:
-        """Fallback parser for models like qwen2.5-coder:14b that emit JSON tool calls in message.content."""
+        """
+        Fallback parser for local models that emit tool calls in message.content instead of
+        structured tool_calls — supports:
+          1. JSON objects (with or without <tool_call> tags or ```json fences)
+          2. Gemma/Gemini leaked tags (<|call:...web_search{...}|> or call:web_search{...})
+          3. Function-call syntax: web_search(query="..."), web_search("..."), web_fetch(url="...")
+          4. Bare CLI-style lines: `web_search <query>` or `web_fetch <url>`
+        """
         valid_names = {t["function"]["name"] for t in get_all_tool_definitions()}
         decoder = json.JSONDecoder()
         extracted: List[Dict[str, Any]] = []
@@ -8196,18 +8204,160 @@ class LocalAICLI:
                     continue
             idx = brace + 1
 
+        # Remove extracted JSON objects and empty ```json``` fences from visible prose
+        if spans:
+            rebuilt: List[str] = []
+            last = 0
+            for s, e in spans:
+                rebuilt.append(scan_text[last:s])
+                last = e
+            rebuilt.append(scan_text[last:])
+            remaining = "".join(rebuilt)
+        else:
+            remaining = scan_text
+
+        # Fallback 2: Gemma-4 / Gemini leaked call syntax:
+        # e.g. <|call:default_api:web_search{query:<|"|>erdafitinib<|"|>}|> or call:web_search{query:"..."}
+        if not extracted:
+            gemma_spans: List[tuple[int, int]] = []
+            gemma_rx = re.compile(
+                r"(?:<\|)?call:(?:[a-zA-Z0-9_]+:)?(web_search|web_fetch)\s*\{([^}]*)\}(?:\|>)?",
+                re.DOTALL,
+            )
+            for m in gemma_rx.finditer(remaining):
+                fn_name = m.group(1)
+                if fn_name not in valid_names:
+                    continue
+                inner = m.group(2).replace('<|"|>', '"').strip()
+                # Quote bare keys for JSON decoding (e.g. query:"foo" -> "query":"foo")
+                json_cand = re.sub(r'(?<=[{,\s])([a-zA-Z_][a-zA-Z0-9_]*)\s*:', r'"\1":', "{" + inner + "}")
+                parsed_args: Dict[str, Any] = {}
+                try:
+                    obj = json.loads(json_cand)
+                    if isinstance(obj, dict):
+                        parsed_args = obj
+                except json.JSONDecodeError:
+                    q_m = re.search(r'(?:query|url)\s*:\s*"([^"]+)"', inner)
+                    if q_m:
+                        parsed_args = {"query" if fn_name == "web_search" else "url": q_m.group(1).strip()}
+                if parsed_args:
+                    extracted.append(
+                        {
+                            "id": f"call_text_{len(extracted)+1}",
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": json.dumps(parsed_args)},
+                        }
+                    )
+                    gemma_spans.append((m.start(), m.end()))
+            if gemma_spans:
+                rebuilt_g: List[str] = []
+                last = 0
+                for s, e in gemma_spans:
+                    rebuilt_g.append(remaining[last:s])
+                    last = e
+                rebuilt_g.append(remaining[last:])
+                remaining = "".join(rebuilt_g)
+
+        # Fallback 3: Function-call syntax: web_search(query="..."), web_search("..."), web_fetch("https://...")
+        if not extracted:
+            fn_spans: List[tuple[int, int]] = []
+            fn_call_rx = re.compile(
+                r"^[ \t]*`?(web_search|web_fetch)\s*\(([^\n\)]+)\)`?[ \t]*$",
+                re.MULTILINE,
+            )
+            for m in fn_call_rx.finditer(remaining):
+                fn_name = m.group(1)
+                if fn_name not in valid_names:
+                    continue
+                arg_body = m.group(2).strip()
+                parsed_args = {}
+                if fn_name == "web_search":
+                    qm = re.search(r'query\s*=\s*(["\'])(.+?)\1', arg_body)
+                    if qm:
+                        parsed_args["query"] = qm.group(2).strip()
+                    else:
+                        pm = re.match(r'^(["\'])(.+?)\1', arg_body)
+                        if pm:
+                            parsed_args["query"] = pm.group(2).strip()
+                        else:
+                            parsed_args["query"] = arg_body.strip("\"' ")
+                    mr = re.search(r"max_results\s*=\s*(\d+)", arg_body)
+                    if mr:
+                        parsed_args["max_results"] = int(mr.group(1))
+                    tp = re.search(r'topic\s*=\s*(["\'])(general|news|docs)\1', arg_body)
+                    if tp:
+                        parsed_args["topic"] = tp.group(2)
+                else:
+                    um = re.search(r'url\s*=\s*(["\'])(https?://[^\s"\']+)\1', arg_body)
+                    if um:
+                        parsed_args["url"] = um.group(2).strip()
+                    else:
+                        pm = re.search(r'(https?://[^\s"\'\)]+)', arg_body)
+                        if pm:
+                            parsed_args["url"] = pm.group(1).strip()
+                    mc = re.search(r"max_chars\s*=\s*(\d+)", arg_body)
+                    if mc:
+                        parsed_args["max_chars"] = int(mc.group(1))
+                if parsed_args.get("query") or parsed_args.get("url"):
+                    extracted.append(
+                        {
+                            "id": f"call_text_{len(extracted)+1}",
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": json.dumps(parsed_args)},
+                        }
+                    )
+                    fn_spans.append((m.start(), m.end()))
+            if fn_spans:
+                rebuilt_f: List[str] = []
+                last = 0
+                for s, e in fn_spans:
+                    rebuilt_f.append(remaining[last:s])
+                    last = e
+                rebuilt_f.append(remaining[last:])
+                remaining = "".join(rebuilt_f)
+
+        # Fallback 4: Bare CLI-style lines emitted by local/abliterated models:
+        # e.g. `web_search erdafitinib effects on height` or `web_fetch https://example.com`
+        if not extracted:
+            prose_guard_rx = re.compile(
+                r"^(?:is|was|are|were|can|could|will|would|should|has|have|had|tool|tools|requires|returned|failed|results|allows|lets|searches|fetches|to)\b",
+                re.IGNORECASE,
+            )
+            kept_lines: List[str] = []
+            for ln in remaining.splitlines():
+                stripped = ln.strip().strip("`").strip()
+                m_ws = re.match(r"^web_search(?:\s*:\s*|\s+)(.+)$", stripped) if "web_search" in valid_names else None
+                m_wf = re.match(r"^web_fetch(?:\s*:\s*|\s+)(https?://\S+)$", stripped) if "web_fetch" in valid_names else None
+                if m_ws:
+                    q_txt = m_ws.group(1).strip().strip("\"'").strip()
+                    if q_txt and not prose_guard_rx.match(q_txt) and len(q_txt) <= 300:
+                        extracted.append(
+                            {
+                                "id": f"call_text_{len(extracted)+1}",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": json.dumps({"query": q_txt})},
+                            }
+                        )
+                        continue
+                elif m_wf:
+                    u_txt = m_wf.group(1).strip().strip("\"'").strip()
+                    if u_txt:
+                        extracted.append(
+                            {
+                                "id": f"call_text_{len(extracted)+1}",
+                                "type": "function",
+                                "function": {"name": "web_fetch", "arguments": json.dumps({"url": u_txt})},
+                            }
+                        )
+                        continue
+                kept_lines.append(ln)
+            if extracted:
+                remaining = "\n".join(kept_lines)
+
         if not extracted:
             return raw_text, []
 
-        # Remove extracted JSON objects and empty ```json``` fences from visible prose
-        rebuilt: List[str] = []
-        last = 0
-        for s, e in spans:
-            rebuilt.append(scan_text[last:s])
-            last = e
-        rebuilt.append(scan_text[last:])
-        cleaned = "".join(rebuilt)
-        cleaned = re.sub(r"```(?:json)?\s*```", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"```(?:json|text|bash|sh|python)?\s*```", "", remaining, flags=re.IGNORECASE).strip()
         return cleaned, extracted
 
     async def _stream_completion(
@@ -8275,6 +8425,16 @@ class LocalAICLI:
                               stripped_vis.startswith("{")
                               or stripped_vis.startswith("```json")
                               or stripped_vis.startswith("<tool_call>")
+                              or stripped_vis.startswith("<|call:")
+                              or stripped_vis.startswith("call:web_")
+                              or stripped_vis.startswith("web_search ")
+                              or stripped_vis.startswith("web_search(")
+                              or stripped_vis.startswith("web_search:")
+                              or stripped_vis.startswith("`web_search ")
+                              or stripped_vis.startswith("web_fetch ")
+                              or stripped_vis.startswith("web_fetch(")
+                              or stripped_vis.startswith("web_fetch:")
+                              or stripped_vis.startswith("`web_fetch ")
                           )
                           if not looks_like_tool_json:
                               clean_vis = re.sub(r"<think>.*?</think>", "", visible_text, flags=re.DOTALL).strip()
@@ -8448,10 +8608,14 @@ class LocalAICLI:
                     for tc in tool_calls:
                         fn = tc.get("function", {})
                         fn_name = fn.get("name", "")
-                        try:
-                            args = json.loads(fn.get("arguments", "{}"))
-                        except json.JSONDecodeError:
-                            args = {}
+                        raw_fn_args = fn.get("arguments", "{}")
+                        if isinstance(raw_fn_args, dict):
+                            args = raw_fn_args
+                        else:
+                            try:
+                                args = json.loads(raw_fn_args or "{}")
+                            except json.JSONDecodeError:
+                                args = {}
                         parsed_calls.append((tc, fn_name, args))
 
                     can_parallel = len(parsed_calls) > 1 and all(

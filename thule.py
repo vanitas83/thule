@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 
 import argparse
 import atexit
@@ -10,7 +10,9 @@ import signal
 import ast
 import asyncio
 import difflib
+import hashlib
 import importlib.util
+import inspect
 import json
 import select
 import os
@@ -20,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -715,6 +718,8 @@ HOOKS_FILE = BASE_DIR / "hooks.json"
 GLOBAL_MEMORY_FILE = BASE_DIR / "MEMORY.md"
 
 MCP_CONFIG_FILE = BASE_DIR / "mcp.json"
+PLUGIN_CONFIG_FILE = BASE_DIR / "plugin_config.json"
+PLUGIN_STORE_STATE_FILE = BASE_DIR / "plugin_store_state.json"
 LOGO_LINES = [
     "   )=(",
     "   ( )",
@@ -987,8 +992,8 @@ class AgentDef:
 
 @dataclass
 class WorkflowStep:
-    agent: str
-    instruction: str
+    agent: str = "default"
+    instruction: str = ""
     id: str = ""
     when: str = ""
     on_pass: str = ""
@@ -999,6 +1004,9 @@ class WorkflowStep:
     model: str = ""
     base_url: str = ""
     api_key: str = ""
+    step_type: str = "agent"
+    config: Dict[str, Any] = field(default_factory=dict)
+    parallel: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -1007,6 +1015,7 @@ class WorkflowDef:
     description: str
     steps: List[WorkflowStep] = field(default_factory=list)
     type: str = "workflow"
+    source_plugin: str = ""
 
 
 @dataclass
@@ -1048,6 +1057,10 @@ class Config:
     web_search_proxy: str = ""
     web_search_eagerness: str = "high"  # "low" | "medium" | "high"
     web_search_gatekeeper_model: str = ""
+    # Plugin Store (GitHub repository) settings:
+    plugin_store_repo: str = ""  # e.g. "owner/repo" or "https://github.com/owner/repo"
+    plugin_store_branch: str = "main"
+    plugin_store_token: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -1549,39 +1562,48 @@ Schema:
     * compact_logo: bool""",
 
     "workflows": """# Thule Workflow Specification
-Workflows are sequential multi-agent execution pipelines in `~/.local_ai_cli/Agents/<name>.json` or `./Agents/<name>.json`.
+Workflows are multi-agent & plugin-extensible execution pipelines in `~/.local_ai_cli/Agents/<name>.json`, `./Agents/<name>.json`, or registered by plugins via `api.register_workflow(...)`.
 Schema:
 - "name": string (slug)
 - "description": string (1-line summary)
 - "steps": array of objects, each containing:
     * "agent": string (name of an existing agent, e.g. 'planner', 'coder', 'reviewer')
-    * "instruction": string (concrete task instruction; supports {{goal}}, {{prev}}, {{steps.<id>}})
+    * "step_type": optional 'agent' (default) or custom plugin step type via `api.register_workflow_step_type(...)`
+    * "config": optional dict passed to plugin workflow step handlers
+    * "instruction": task instruction; supports {{goal}}, {{prev}}, {{steps.<id>}}, {{state.<key>}}
     * "id": optional step label for {{steps.<id>}} references and branch targets
-    * "when": optional condition (e.g. "contains:FAIL", "!contains:PASS", "regex:ERROR", "prev != ''")
+    * "when": optional condition ("contains:...", "!contains:...", "regex:...", "equals:...", "state:k=v", or plugin "<cond>:<arg>")
     * "on_pass" / "on_fail" / "next": optional target step id (or "end") for branching/loops
     * "max_retries": optional int (max re-entries when jumping back to this step, default 0)
+    * "parallel": optional array of {"agent": ..., "instruction": ...} branches run concurrently
 - "type": "workflow"
-Context and diffs are handed off sequentially between agents across all pipeline steps.""",
+Plugins can also register BeforeWorkflow, BeforeStep, AfterStep, OnStepError, and AfterWorkflow hooks.""",
 
-    "plugins": """# Thule Plugin Developer Guide & PluginAPI SDK
-Plugins are Python modules in `~/.local_ai_cli/Plugins/<slug>.py` or `./.thule/Plugins/<slug>.py`.
-Every plugin must define:
-1. `PLUGIN_META = {"name": "slug", "version": "0.1.0", "description": "..."}`
-2. `def register(api: PluginAPI):`
+    "plugins": """# Thule Plugin Developer Guide, PluginAPI SDK & Plugin Store
+Plugins are Python modules (`Plugins/<slug>.py`) or packages (`Plugins/<slug>/plugin.py` or `__init__.py`) in `~/.local_ai_cli/Plugins/` or `./.thule/Plugins/`.
+Every plugin defines:
+1. `PLUGIN_META = {"name": "...", "slug": "...", "version": "1.0.0", "author": "...", "description": "...", "tags": [...]}`
+2. `def register(api: PluginAPI):` (and optional `def unregister(api):`)
 
 Available PluginAPI methods:
-- `api.cwd -> Path`: workspace root directory.
-- `api.register_tool(name: str, description: str, parameters: dict, handler: Callable)`:
-    * parameters: standard JSON Schema object {"type": "object", "properties": {...}, "required": [...]}
-    * handler signature: `def handler(args: dict) -> str` (or `def handler(args: dict, api) -> str`)
-- `api.register_command(name: str, description: str, handler: Callable)`:
-    * registers slash command (e.g. name='todos' -> /todos)
-    * handler signature: `def handler(arg_str: str) -> str`
-- `api.register_hook(event: str, handler: Callable, matcher: str = "")`:
-    * event: 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'Stop'
-- `api.register_tab(name: str, title: str, render_fn: Callable, on_key: Optional[Callable] = None)`:
-    * registers custom interactive TUI tab.
-Plugins hot-reload automatically upon saving without restarting the CLI.""",
+- `api.cwd` / `api.plugin_dir` / `api.data_dir`: workspace, plugin, and private plugin data paths.
+- `api.register_tool(name, description, parameters, handler, *, halts_generation=False, requires_approval=False, parallel_safe=False)`:
+    * handler signature: `(args)`, `(args, api)`, or `(args, api, cli)` (sync or async)
+    * return `api.tool_result(output, halt_generation=True, display=...)` to immediately halt AI text generation!
+- `api.register_setting(key, label, setting_type, default, description, options=None)` / `api.get_config(key)` / `api.set_config(key, val)`:
+    * persisted in `plugin_config.json` and editable via Settings -> Plugin Store -> Configure Plugins.
+- `api.register_command(name, description, handler, *, args_hint="")`: slash commands (sync or async).
+- `api.register_hook(event, handler, matcher="")`: UserPromptSubmit | PreToolUse | PostToolUse | Stop | SystemPromptBuild | BeforeLLMRequest | AfterLLMResponse.
+- `api.register_tab(name, title, render_fn, on_key=None, *, priority=100)`: custom interactive TUI tab.
+- `api.register_prompt_provider(name, provider_fn, *, priority=100)`: inject dynamic system prompt context.
+- `api.register_workflow_step_type(step_type, handler)` / `api.register_workflow_condition(name, evaluator)` / `api.register_workflow_hook(event, handler)` / `api.register_workflow(workflow_def)`.
+- `await api.call_llm(messages, *, model=None, provider=None, base_url=None, api_key=None)` & `api.emit_chat(item)`.
+
+Plugin Store & Update System:
+- Access via Settings -> Plugin Store (or `/plugins store`).
+- Manage Plugins: Left pane = installed plugins (toggle, update, update all, configure, uninstall); Right pane = available plugins from configured GitHub repo (with bottom Author & Description section).
+- Configure Plugins: Edit per-plugin settings with live tooltips.
+- GitHub repo format: `owner/repo` with `registry.json` (or auto-discovered `plugins/*.py`). Updates support semver + SHA-256 verification and automatic rollback on load error.""",
 
     "hooks": """# Thule Lifecycle Hooks Reference
 Configured in `~/.local_ai_cli/hooks.json` or `./.thule/hooks.json`.
@@ -1718,6 +1740,60 @@ def load_themes() -> Dict[str, Dict[str, Any]]:
     return themes
 
 
+def _parse_semver(version: str) -> Tuple[Tuple[int, ...], str]:
+    raw = str(version or "0.0.0").strip().lstrip("vV")
+    if "-" in raw:
+        main_part, pre_part = raw.split("-", 1)
+    else:
+        main_part, pre_part = raw, ""
+    nums: List[int] = []
+    for tok in main_part.split("."):
+        m = re.match(r"(\d+)", tok.strip())
+        nums.append(int(m.group(1)) if m else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums), pre_part
+
+
+def compare_versions(v1: str, v2: str) -> int:
+    """Compare two semver-like strings. Returns -1 if v1 < v2, 0 if equal, 1 if v1 > v2."""
+    n1, p1 = _parse_semver(v1)
+    n2, p2 = _parse_semver(v2)
+    if n1 != n2:
+        return -1 if n1 < n2 else 1
+    if p1 == p2:
+        return 0
+    if not p1:
+        return 1
+    if not p2:
+        return -1
+    return -1 if p1 < p2 else 1
+
+
+def _extract_plugin_meta_static(py_source: str) -> Dict[str, Any]:
+    """Safely extract PLUGIN_META dict from Python source using AST without executing code."""
+    try:
+        tree = ast.parse(py_source)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "PLUGIN_META":
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, dict):
+                            return val
+    except Exception:
+        pass
+    return {}
+
+
+@dataclass
+class PluginToolResult:
+    output: str
+    halt_generation: bool = False
+    display: Optional[Any] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
 @dataclass
 class PluginToolSpec:
     plugin: str
@@ -1725,6 +1801,9 @@ class PluginToolSpec:
     description: str
     parameters: Dict[str, Any]
     handler: Any
+    halts_generation: bool = False
+    requires_approval: bool = False
+    parallel_safe: bool = False
 
 
 @dataclass
@@ -1733,6 +1812,7 @@ class PluginCommandSpec:
     name: str
     description: str
     handler: Any
+    args_hint: str = ""
 
 
 @dataclass
@@ -1750,16 +1830,166 @@ class PluginTabSpec:
     title: str
     render_fn: Any
     on_key: Any = None
+    icon: str = ""
+    priority: int = 100
+
+
+@dataclass
+class PluginSettingSpec:
+    plugin: str
+    key: str
+    label: str
+    setting_type: str = "str"  # "bool" | "select" | "str" | "secret" | "int" | "float"
+    default: Any = ""
+    description: str = ""
+    options: List[str] = field(default_factory=list)
+    min_val: Optional[float] = None
+    max_val: Optional[float] = None
+
+
+@dataclass
+class PluginPromptProviderSpec:
+    plugin: str
+    name: str
+    provider_fn: Any
+    priority: int = 100
+
+
+@dataclass
+class PluginWorkflowStepSpec:
+    plugin: str
+    step_type: str
+    handler: Any
+    description: str = ""
+
+
+@dataclass
+class PluginWorkflowConditionSpec:
+    plugin: str
+    name: str
+    evaluator: Any
+    description: str = ""
+
+
+@dataclass
+class PluginWorkflowHookSpec:
+    plugin: str
+    event: str  # "BeforeWorkflow" | "BeforeStep" | "AfterStep" | "OnStepError" | "AfterWorkflow"
+    workflow_matcher: str
+    handler: Any
+
+
+@dataclass
+class WorkflowStepResult:
+    output: str = ""
+    status: str = "pass"  # "pass" | "fail" | "skip" | "halt"
+    next_step: str = ""
+    state_updates: Dict[str, Any] = field(default_factory=dict)
+    append_context: bool = True
+
+
+@dataclass
+class WorkflowContext:
+    workflow: WorkflowDef
+    goal: str
+    step_outputs: Dict[str, str] = field(default_factory=dict)
+    prev_output: str = ""
+    state: Dict[str, Any] = field(default_factory=dict)
+    accumulated_context: str = ""
+    cli: Any = None
+    current_step_index: int = 0
+    halted: bool = False
+    halt_reason: str = ""
+
+    def render_template(self, text: str) -> str:
+        out = str(text or "").replace("{{goal}}", self.goal).replace("{{prev}}", self.prev_output)
+        for sid, sval in self.step_outputs.items():
+            out = out.replace(f"{{{{steps.{sid}}}}}", str(sval))
+        for skey, sval in self.state.items():
+            out = out.replace(f"{{{{state.{skey}}}}}", str(sval))
+        return out
+
+    def halt(self, reason: str = "") -> None:
+        self.halted = True
+        self.halt_reason = reason
+
+
+PLUGIN_HOOK_EVENTS = (
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "SystemPromptBuild",
+    "BeforeLLMRequest",
+    "AfterLLMResponse",
+)
+
+WORKFLOW_HOOK_EVENTS = (
+    "BeforeWorkflow",
+    "BeforeStep",
+    "AfterStep",
+    "OnStepError",
+    "AfterWorkflow",
+)
 
 
 class PluginAPI:
-    def __init__(self, plugin_name: str, registry: "PluginRegistry") -> None:
+    def __init__(self, plugin_name: str, registry: "PluginRegistry", plugin_path: Optional[Path] = None) -> None:
         self.plugin_name = plugin_name
         self._registry = registry
+        self._plugin_path = plugin_path
 
     @property
     def cwd(self) -> Path:
         return Path.cwd()
+
+    @property
+    def plugin_dir(self) -> Path:
+        if self._plugin_path is not None:
+            return self._plugin_path if self._plugin_path.is_dir() else self._plugin_path.parent
+        return PLUGINS_DIR
+
+    @property
+    def data_dir(self) -> Path:
+        d = PLUGINS_DIR / "_data" / self.plugin_name
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @property
+    def cli(self) -> Any:
+        return self._registry._cli
+
+    def tool_result(
+        self,
+        output: str,
+        *,
+        halt_generation: bool = False,
+        display: Optional[Any] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> PluginToolResult:
+        return PluginToolResult(
+            output=str(output),
+            halt_generation=bool(halt_generation),
+            display=display,
+            metadata=dict(metadata or {}),
+        )
+
+    def workflow_step_result(
+        self,
+        output: str = "",
+        *,
+        status: str = "pass",
+        next_step: str = "",
+        state_updates: Optional[Dict[str, Any]] = None,
+        append_context: bool = True,
+    ) -> WorkflowStepResult:
+        return WorkflowStepResult(
+            output=str(output),
+            status=status,
+            next_step=next_step,
+            state_updates=dict(state_updates or {}),
+            append_context=append_context,
+        )
 
     def register_tool(
         self,
@@ -1767,6 +1997,10 @@ class PluginAPI:
         description: str,
         parameters: Dict[str, Any],
         handler: Any,
+        *,
+        halts_generation: bool = False,
+        requires_approval: bool = False,
+        parallel_safe: bool = False,
     ) -> None:
         clean_name = re.sub(r"[^a-zA-Z0-9_]+", "_", name).strip("_")
         if clean_name:
@@ -1776,9 +2010,19 @@ class PluginAPI:
                 description=description,
                 parameters=parameters or {"type": "object", "properties": {}},
                 handler=handler,
+                halts_generation=bool(halts_generation),
+                requires_approval=bool(requires_approval),
+                parallel_safe=bool(parallel_safe),
             )
 
-    def register_command(self, name: str, description: str, handler: Any) -> None:
+    def register_command(
+        self,
+        name: str,
+        description: str,
+        handler: Any,
+        *,
+        args_hint: str = "",
+    ) -> None:
         cmd_name = "/" + name.lstrip("/").strip().lower()
         if len(cmd_name) > 1:
             self._registry.commands[cmd_name] = PluginCommandSpec(
@@ -1786,10 +2030,11 @@ class PluginAPI:
                 name=cmd_name,
                 description=description,
                 handler=handler,
+                args_hint=args_hint,
             )
 
     def register_hook(self, event: str, handler: Any, matcher: str = "") -> None:
-        if event in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
+        if event in PLUGIN_HOOK_EVENTS:
             self._registry.hooks.append(
                 PluginHookSpec(plugin=self.plugin_name, event=event, matcher=matcher, handler=handler)
             )
@@ -1800,6 +2045,9 @@ class PluginAPI:
         title: str,
         render_fn: Any,
         on_key: Any = None,
+        *,
+        icon: str = "",
+        priority: int = 100,
     ) -> None:
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name).strip("-").lower()
         if slug and slug not in TABS:
@@ -1809,7 +2057,279 @@ class PluginAPI:
                 title=title or slug.upper(),
                 render_fn=render_fn,
                 on_key=on_key,
+                icon=icon,
+                priority=int(priority),
             )
+
+    def register_setting(
+        self,
+        key: str,
+        label: str,
+        setting_type: str = "str",
+        default: Any = "",
+        description: str = "",
+        options: Optional[List[str]] = None,
+        min_val: Optional[float] = None,
+        max_val: Optional[float] = None,
+    ) -> None:
+        clean_key = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(key)).strip("_")
+        if not clean_key:
+            return
+        stype = str(setting_type or "str").strip().lower()
+        if stype == "string":
+            stype = "str"
+        elif stype == "boolean":
+            stype = "bool"
+        elif stype == "choice":
+            stype = "select"
+        spec = PluginSettingSpec(
+            plugin=self.plugin_name,
+            key=clean_key,
+            label=label or clean_key,
+            setting_type=stype,
+            default=default,
+            description=description,
+            options=list(options or []),
+            min_val=min_val,
+            max_val=max_val,
+        )
+        plist = self._registry.settings.setdefault(self.plugin_name, [])
+        for i, existing in enumerate(plist):
+            if existing.key == clean_key:
+                plist[i] = spec
+                break
+        else:
+            plist.append(spec)
+
+    def register_config_schema(self, schema: List[Dict[str, Any]]) -> None:
+        for item in schema or []:
+            if not isinstance(item, dict) or not item.get("key"):
+                continue
+            self.register_setting(
+                key=str(item["key"]),
+                label=str(item.get("label") or item["key"]),
+                setting_type=str(item.get("type") or item.get("setting_type") or "str"),
+                default=item.get("default", ""),
+                description=str(item.get("description") or ""),
+                options=list(item.get("options") or []),
+                min_val=item.get("min_val"),
+                max_val=item.get("max_val"),
+            )
+
+    def get_config(self, key: str, default: Any = None) -> Any:
+        return self._registry.get_plugin_setting(self.plugin_name, key, default)
+
+    def set_config(self, key: str, value: Any) -> None:
+        self._registry.set_plugin_setting(self.plugin_name, key, value)
+
+    def get_all_config(self) -> Dict[str, Any]:
+        return self._registry.get_all_plugin_settings(self.plugin_name)
+
+    def register_prompt_provider(self, name: str, provider_fn: Any, *, priority: int = 100) -> None:
+        self._registry.prompt_providers.append(
+            PluginPromptProviderSpec(
+                plugin=self.plugin_name,
+                name=name or self.plugin_name,
+                provider_fn=provider_fn,
+                priority=int(priority),
+            )
+        )
+
+    def register_workflow_step_type(self, step_type: str, handler: Any, description: str = "") -> None:
+        clean = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(step_type)).strip("_").lower()
+        if clean:
+            self._registry.workflow_step_types[clean] = PluginWorkflowStepSpec(
+                plugin=self.plugin_name,
+                step_type=clean,
+                handler=handler,
+                description=description,
+            )
+
+    def register_workflow_condition(self, name: str, evaluator: Any, description: str = "") -> None:
+        clean = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(name)).strip("_").lower()
+        if clean:
+            self._registry.workflow_conditions[clean] = PluginWorkflowConditionSpec(
+                plugin=self.plugin_name,
+                name=clean,
+                evaluator=evaluator,
+                description=description,
+            )
+
+    def register_workflow_hook(self, event: str, handler: Any, workflow_matcher: str = "") -> None:
+        if event in WORKFLOW_HOOK_EVENTS:
+            self._registry.workflow_hooks.append(
+                PluginWorkflowHookSpec(
+                    plugin=self.plugin_name,
+                    event=event,
+                    workflow_matcher=workflow_matcher,
+                    handler=handler,
+                )
+            )
+
+    def register_workflow(self, workflow_def: Dict[str, Any]) -> None:
+        if not isinstance(workflow_def, dict):
+            return
+        wf_name = str(workflow_def.get("name") or "").strip()
+        if not wf_name:
+            return
+        step_fields = WorkflowStep.__dataclass_fields__
+        steps = [
+            WorkflowStep(**{k: v for k, v in s.items() if k in step_fields})
+            for s in workflow_def.get("steps", [])
+            if isinstance(s, dict)
+        ]
+        self._registry.workflows[wf_name] = WorkflowDef(
+            name=wf_name,
+            description=str(workflow_def.get("description") or ""),
+            steps=steps,
+            source_plugin=self.plugin_name,
+        )
+
+    def get_endpoint_config(self) -> Dict[str, Any]:
+        cli = self._registry._cli
+        cfg = cli.config if cli is not None else Config.load()
+        return {
+            "provider": cfg.provider,
+            "base_url": cfg.base_url,
+            "api_key": cfg.api_key,
+            "model": cfg.model,
+            "temperature": cfg.temperature,
+            "max_tokens": cfg.max_tokens,
+            "num_ctx": cfg.num_ctx,
+        }
+
+    def emit_chat(self, item: Any) -> None:
+        cli = self._registry._cli
+        if cli is not None:
+            cli.chat_items.append(item)
+            if getattr(cli, "active_tab", "") == "prompt" and hasattr(cli, "render_prompt_view"):
+                try:
+                    cli.render_prompt_view("", 0)
+                except Exception:
+                    pass
+
+    async def call_llm(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        model: Optional[str] = None,
+        provider: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        temperature: float = 0.1,
+        max_tokens: int = 4096,
+        timeout: float = 120.0,
+    ) -> str:
+        """Async helper allowing plugins to call an LLM or Vision model via Thule's endpoint or custom overrides."""
+        ep = self.get_endpoint_config()
+        eff_provider = (provider or ep["provider"] or "openai").strip().lower()
+        eff_base = (base_url or ep["base_url"] or "http://localhost:11434/v1").strip().rstrip("/")
+        eff_key = api_key if api_key is not None and api_key != "" else ep["api_key"]
+        eff_model = (model or ep["model"] or "").strip()
+
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if eff_key:
+            headers["Authorization"] = f"Bearer {eff_key}"
+
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if eff_provider == "anthropic":
+                anth_headers = {
+                    "Content-Type": "application/json",
+                    "x-api-key": eff_key,
+                    "anthropic-version": "2023-06-01",
+                }
+                sys_parts: List[str] = []
+                anth_msgs: List[Dict[str, Any]] = []
+                for m in messages:
+                    role = m.get("role", "user")
+                    content = m.get("content", "")
+                    if role == "system":
+                        sys_parts.append(str(content))
+                    else:
+                        if isinstance(content, list):
+                            blocks: List[Dict[str, Any]] = []
+                            for blk in content:
+                                if isinstance(blk, dict) and blk.get("type") == "image_url":
+                                    url = (blk.get("image_url") or {}).get("url", "")
+                                    if url.startswith("data:") and ";base64," in url:
+                                        hdr, b64 = url.split(";base64,", 1)
+                                        media = hdr[5:] or "image/png"
+                                        blocks.append({
+                                            "type": "image",
+                                            "source": {"type": "base64", "media_type": media, "data": b64},
+                                        })
+                                elif isinstance(blk, dict) and blk.get("type") == "text":
+                                    blocks.append({"type": "text", "text": str(blk.get("text", ""))})
+                            anth_msgs.append({"role": role, "content": blocks})
+                        else:
+                            anth_msgs.append({"role": role, "content": str(content)})
+                payload: Dict[str, Any] = {
+                    "model": eff_model,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "messages": anth_msgs,
+                }
+                if sys_parts:
+                    payload["system"] = "\n".join(sys_parts)
+                url = eff_base if eff_base.endswith("/messages") else f"{eff_base}/messages"
+                resp = await client.post(url, headers=anth_headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                return "".join(
+                    b.get("text", "") for b in data.get("content", []) if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+
+            if eff_provider == "ollama_native":
+                root = eff_base[:-3] if eff_base.endswith("/v1") else eff_base
+                ol_msgs: List[Dict[str, Any]] = []
+                for m in messages:
+                    content = m.get("content", "")
+                    if isinstance(content, list):
+                        texts: List[str] = []
+                        imgs: List[str] = []
+                        for blk in content:
+                            if isinstance(blk, dict) and blk.get("type") == "text":
+                                texts.append(str(blk.get("text", "")))
+                            elif isinstance(blk, dict) and blk.get("type") == "image_url":
+                                u = (blk.get("image_url") or {}).get("url", "")
+                                if ";base64," in u:
+                                    imgs.append(u.split(";base64,", 1)[1])
+                        entry: Dict[str, Any] = {"role": m.get("role", "user"), "content": "\n".join(texts)}
+                        if imgs:
+                            entry["images"] = imgs
+                        ol_msgs.append(entry)
+                    else:
+                        ol_msgs.append({"role": m.get("role", "user"), "content": str(content)})
+                resp = await client.post(
+                    f"{root}/api/chat",
+                    headers=headers,
+                    json={
+                        "model": eff_model,
+                        "messages": ol_msgs,
+                        "stream": False,
+                        "options": {"temperature": temperature, "num_predict": max_tokens},
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return str((data.get("message") or {}).get("content") or "").strip()
+
+            # Default: OpenAI-compatible /chat/completions (works with Ollama /v1, Strata, vLLM, LM Studio, OpenAI, OpenRouter, Gemini OpenAI endpoint, etc.)
+            url = eff_base if eff_base.endswith("/chat/completions") else f"{eff_base}/chat/completions"
+            payload = {
+                "model": eff_model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": False,
+            }
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            msg = data["choices"][0]["message"]
+            raw_content = str(msg.get("content") or "")
+            raw_content = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+            return raw_content
 
 
 class PluginRegistry:
@@ -1819,60 +2339,773 @@ class PluginRegistry:
         self.commands: Dict[str, PluginCommandSpec] = {}
         self.hooks: List[PluginHookSpec] = []
         self.tabs: Dict[str, PluginTabSpec] = {}
+        self.settings: Dict[str, List[PluginSettingSpec]] = {}
+        self.prompt_providers: List[PluginPromptProviderSpec] = []
+        self.workflow_step_types: Dict[str, PluginWorkflowStepSpec] = {}
+        self.workflow_conditions: Dict[str, PluginWorkflowConditionSpec] = {}
+        self.workflow_hooks: List[PluginWorkflowHookSpec] = []
+        self.workflows: Dict[str, WorkflowDef] = {}
         self.errors: Dict[str, str] = {}
+        self._loaded_modules: Dict[str, Any] = {}
+        self._plugin_apis: Dict[str, PluginAPI] = {}
+        self._config_cache: Dict[str, Dict[str, Any]] = {}
+        self._cli: Any = None
+
+    def bind_cli(self, cli: Any) -> None:
+        self._cli = cli
+
+    def _load_persisted_configs(self) -> Dict[str, Dict[str, Any]]:
+        if PLUGIN_CONFIG_FILE.exists():
+            try:
+                raw = json.loads(PLUGIN_CONFIG_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+            except Exception:
+                pass
+        return {}
+
+    def _save_persisted_configs(self) -> None:
+        try:
+            _atomic_write_text(PLUGIN_CONFIG_FILE, json.dumps(self._config_cache, indent=2))
+        except Exception:
+            pass
+
+    def get_plugin_setting(self, plugin_slug: str, key: str, default: Any = None) -> Any:
+        pconf = self._config_cache.get(plugin_slug, {})
+        if key in pconf:
+            return pconf[key]
+        for spec in self.settings.get(plugin_slug, []):
+            if spec.key == key:
+                return spec.default
+        return default
+
+    def set_plugin_setting(self, plugin_slug: str, key: str, value: Any) -> None:
+        pconf = self._config_cache.setdefault(plugin_slug, {})
+        pconf[key] = value
+        self._save_persisted_configs()
+
+    def reset_plugin_setting(self, plugin_slug: str, key: str) -> None:
+        pconf = self._config_cache.get(plugin_slug)
+        if pconf and key in pconf:
+            del pconf[key]
+            self._save_persisted_configs()
+
+    def reset_all_plugin_settings(self, plugin_slug: str) -> None:
+        if plugin_slug in self._config_cache:
+            del self._config_cache[plugin_slug]
+            self._save_persisted_configs()
+
+    def get_all_plugin_settings(self, plugin_slug: str) -> Dict[str, Any]:
+        merged: Dict[str, Any] = {}
+        for spec in self.settings.get(plugin_slug, []):
+            merged[spec.key] = spec.default
+        merged.update(self._config_cache.get(plugin_slug, {}))
+        return merged
+
+    def _unload_all(self) -> None:
+        for slug, mod in list(self._loaded_modules.items()):
+            for fn_name in ("unregister", "on_unload"):
+                fn = getattr(mod, fn_name, None)
+                if callable(fn):
+                    try:
+                        sig = inspect.signature(fn)
+                        if len(sig.parameters) >= 1:
+                            fn(self._plugin_apis.get(slug))
+                        else:
+                            fn()
+                    except Exception:
+                        pass
+                    break
+        self._loaded_modules.clear()
+        self._plugin_apis.clear()
+
+    def _discover_plugin_entries(self) -> List[Tuple[str, Path, bool]]:
+        """Discover single-file (.py) and package (<slug>/plugin.py or __init__.py) plugins."""
+        found: Dict[str, Tuple[Path, bool]] = {}
+        for folder in (PLUGINS_DIR, Path.cwd() / ".thule" / "Plugins"):
+            if not folder.exists():
+                continue
+            for item in sorted(folder.iterdir()):
+                if item.name.startswith("_") or item.name.startswith("."):
+                    continue
+                if item.is_file() and item.suffix == ".py":
+                    found[item.stem] = (item, False)
+                elif item.is_dir():
+                    entry = item / "plugin.py"
+                    if not entry.is_file():
+                        entry = item / "__init__.py"
+                    if entry.is_file():
+                        found[item.name] = (entry, True)
+        return [(slug, path, is_pkg) for slug, (path, is_pkg) in sorted(found.items())]
 
     def reload(self, disabled: Optional[List[str]] = None) -> None:
         disabled_set = set(disabled or [])
+        self._unload_all()
+        self._config_cache = self._load_persisted_configs()
         self.plugins.clear()
         self.tools.clear()
         self.commands.clear()
         self.hooks.clear()
         self.tabs.clear()
+        self.settings.clear()
+        self.prompt_providers.clear()
+        self.workflow_step_types.clear()
+        self.workflow_conditions.clear()
+        self.workflow_hooks.clear()
+        self.workflows.clear()
         self.errors.clear()
 
-        for folder in (PLUGINS_DIR, Path.cwd() / ".thule" / "Plugins"):
-            if not folder.exists():
-                continue
-            for fp in sorted(folder.glob("*.py")):
-                if fp.name.startswith("_"):
-                    continue
-                slug = fp.stem
-                meta = {"name": slug, "version": "0.1.0", "description": "", "path": str(fp), "enabled": slug not in disabled_set}
-                self.plugins[slug] = meta
-                if slug in disabled_set:
-                    continue
+        for slug, fp, is_pkg in self._discover_plugin_entries():
+            meta: Dict[str, Any] = {
+                "slug": slug,
+                "name": slug,
+                "version": "0.1.0",
+                "author": "Unknown",
+                "description": "",
+                "tags": [],
+                "homepage": "",
+                "min_thule_version": "",
+                "dependencies": [],
+                "path": str(fp),
+                "is_package": is_pkg,
+                "enabled": slug not in disabled_set,
+            }
+            # Read optional package plugin.json manifest first
+            if is_pkg and (fp.parent / "plugin.json").is_file():
                 try:
-                    spec = importlib.util.spec_from_file_location(f"thule_plugin_{slug}_{abs(hash(str(fp)))}", fp)
-                    if spec is None or spec.loader is None:
-                        continue
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    raw_meta = getattr(mod, "PLUGIN_META", None)
-                    if isinstance(raw_meta, dict):
-                        meta.update({k: v for k, v in raw_meta.items() if k in ("name", "version", "description")})
-                    reg_fn = getattr(mod, "register", None)
-                    if callable(reg_fn):
-                        reg_fn(PluginAPI(slug, self))
-                except Exception as exc:
-                    self.errors[slug] = str(exc)
+                    jmeta = json.loads((fp.parent / "plugin.json").read_text(encoding="utf-8"))
+                    if isinstance(jmeta, dict):
+                        for k in ("name", "version", "author", "description", "tags", "homepage", "min_thule_version", "dependencies"):
+                            if k in jmeta:
+                                meta[k] = jmeta[k]
+                except Exception:
+                    pass
+            # Static AST extraction ensures even disabled plugins display accurate version/author/description
+            try:
+                src_text = fp.read_text(encoding="utf-8")
+                static_meta = _extract_plugin_meta_static(src_text)
+                for k in ("name", "version", "author", "description", "tags", "homepage", "min_thule_version", "dependencies"):
+                    if k in static_meta:
+                        meta[k] = static_meta[k]
+            except Exception:
+                pass
+
+            self.plugins[slug] = meta
+            if slug in disabled_set:
+                continue
+
+            try:
+                mod_name = f"thule_plugin_{re.sub(r'[^a-zA-Z0-9_]', '_', slug)}_{abs(hash(str(fp)))}"
+                if is_pkg:
+                    spec = importlib.util.spec_from_file_location(
+                        mod_name, fp, submodule_search_locations=[str(fp.parent)]
+                    )
+                else:
+                    spec = importlib.util.spec_from_file_location(mod_name, fp)
+                if spec is None or spec.loader is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                self._loaded_modules[slug] = mod
+
+                raw_meta = getattr(mod, "PLUGIN_META", None)
+                if isinstance(raw_meta, dict):
+                    for k in ("name", "version", "author", "description", "tags", "homepage", "min_thule_version", "dependencies"):
+                        if k in raw_meta:
+                            meta[k] = raw_meta[k]
+
+                api = PluginAPI(slug, self, plugin_path=fp)
+                self._plugin_apis[slug] = api
+                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("config_schema"), list):
+                    api.register_config_schema(raw_meta["config_schema"])
+
+                reg_fn = getattr(mod, "register", None)
+                if callable(reg_fn):
+                    reg_fn(api)
+            except Exception as exc:
+                self.errors[slug] = str(exc)
+
+    def get_api(self, slug: str) -> Optional[PluginAPI]:
+        return self._plugin_apis.get(slug)
 
     def tool_definitions(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for t in self.tools.values():
+            halt_note = " [Halts AI generation after executing.]" if t.halts_generation else ""
             out.append(
                 {
                     "type": "function",
                     "function": {
                         "name": t.name,
-                        "description": f"[plugin:{t.plugin}] {t.description}",
+                        "description": f"[plugin:{t.plugin}] {t.description}{halt_note}",
                         "parameters": t.parameters,
                     },
                 }
             )
         return out
 
+    def run_plugin_hooks(self, event: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
+        feedback: List[str] = []
+        target_text = str(payload.get("tool_name", "") or payload.get("prompt", "") or "")
+        for h in self.hooks:
+            if h.event != event:
+                continue
+            if h.matcher and not re.search(h.matcher, target_text):
+                continue
+            try:
+                api = self._plugin_apis.get(h.plugin)
+                sig = inspect.signature(h.handler)
+                if len(sig.parameters) >= 2:
+                    res = h.handler(payload, api)
+                else:
+                    res = h.handler(payload)
+                if res is False:
+                    return False, f"Blocked by plugin:{h.plugin} ({event} hook)"
+                if isinstance(res, tuple) and len(res) >= 1 and res[0] is False:
+                    reason = str(res[1]) if len(res) > 1 else f"Blocked by plugin:{h.plugin}"
+                    return False, reason
+                if isinstance(res, dict):
+                    if res.get("allow") is False or res.get("block") is True:
+                        return False, str(res.get("reason") or f"Blocked by plugin:{h.plugin}")
+                    if res.get("feedback"):
+                        feedback.append(str(res["feedback"]))
+                elif isinstance(res, str) and res.strip():
+                    feedback.append(res.strip())
+            except Exception as exc:
+                feedback.append(f"[plugin:{h.plugin} {event} hook error: {exc}]")
+        return True, "\n".join(feedback)
+
+    async def run_workflow_hooks(
+        self,
+        event: str,
+        wf_ctx: WorkflowContext,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        wf_name = wf_ctx.workflow.name
+        payload = dict(extra or {})
+        for h in self.workflow_hooks:
+            if h.event != event:
+                continue
+            if h.workflow_matcher and not re.search(h.workflow_matcher, wf_name):
+                continue
+            try:
+                api = self._plugin_apis.get(h.plugin)
+                sig = inspect.signature(h.handler)
+                n_params = len(sig.parameters)
+                if n_params >= 3:
+                    res = h.handler(wf_ctx, payload, api)
+                elif n_params == 2:
+                    res = h.handler(wf_ctx, payload)
+                else:
+                    res = h.handler(wf_ctx)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, dict):
+                    results.append(res)
+            except Exception as exc:
+                if wf_ctx.cli is not None:
+                    wf_ctx.cli.chat_items.append(
+                        f"[dim][plugin:{h.plugin} workflow {event} hook error: {exc}][/]"
+                    )
+        return results
+
+    def get_prompt_additions(self, agent: AgentDef, inline_skills: List[str], cli: Any) -> List[str]:
+        additions: List[str] = []
+        for spec in sorted(self.prompt_providers, key=lambda p: p.priority):
+            try:
+                api = self._plugin_apis.get(spec.plugin)
+                sig = inspect.signature(spec.provider_fn)
+                n_params = len(sig.parameters)
+                if n_params >= 3:
+                    val = spec.provider_fn(agent, inline_skills, api)
+                elif n_params == 2:
+                    val = spec.provider_fn(agent, api)
+                elif n_params == 1:
+                    val = spec.provider_fn(api)
+                else:
+                    val = spec.provider_fn()
+                if isinstance(val, str) and val.strip():
+                    additions.append(val.strip())
+            except Exception:
+                pass
+        ok, hook_txt = self.run_plugin_hooks("SystemPromptBuild", {"agent": agent.name, "skills": inline_skills})
+        if ok and hook_txt.strip():
+            additions.append(hook_txt.strip())
+        return additions
+
 
 PLUGIN_REGISTRY = PluginRegistry()
+
+
+# ==============================================================================
+# PLUGIN STORE & GITHUB UPDATE MANAGER
+# ==============================================================================
+class PluginStoreManager:
+    """Downloads, installs, tracks, and updates Thule plugins from a GitHub repo (or local store)."""
+
+    def __init__(self) -> None:
+        self._catalog_cache: List[Dict[str, Any]] = []
+        self._catalog_repo_key: str = ""
+        self._catalog_fetched_at: float = 0.0
+        self._last_error: str = ""
+
+    @staticmethod
+    def parse_repo_spec(repo_spec: str, default_branch: str = "main") -> Dict[str, Any]:
+        raw = (repo_spec or "").strip()
+        if not raw:
+            return {"kind": "none"}
+        if raw.startswith("file://"):
+            p = Path(raw[7:]).expanduser().resolve()
+            return {"kind": "local", "path": p, "label": str(p), "branch": default_branch}
+        if raw.startswith("/") or raw.startswith("./") or raw.startswith("../") or raw.startswith("~"):
+            p = Path(raw).expanduser().resolve()
+            return {"kind": "local", "path": p, "label": str(p), "branch": default_branch}
+
+        # GitHub URL: https://github.com/owner/repo[/tree/branch]
+        m = re.match(
+            r"^(?:https?://)?(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+?)(?:\.git)?(?:/tree/([^/\s#?]+))?/?$",
+            raw,
+            re.IGNORECASE,
+        )
+        if m:
+            owner, repo, branch = m.group(1), m.group(2), m.group(3) or default_branch or "main"
+            return {
+                "kind": "github",
+                "owner": owner,
+                "repo": repo,
+                "branch": branch,
+                "label": f"{owner}/{repo}@{branch}",
+            }
+
+        # Short form: owner/repo or owner/repo@branch
+        m2 = re.match(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:@([^\s]+))?$", raw)
+        if m2:
+            owner, repo, branch = m2.group(1), m2.group(2), m2.group(3) or default_branch or "main"
+            return {
+                "kind": "github",
+                "owner": owner,
+                "repo": repo,
+                "branch": branch,
+                "label": f"{owner}/{repo}@{branch}",
+            }
+        return {"kind": "invalid", "raw": raw}
+
+    def load_state(self) -> Dict[str, Dict[str, Any]]:
+        if PLUGIN_STORE_STATE_FILE.exists():
+            try:
+                data = json.loads(PLUGIN_STORE_STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def save_state(self, state: Dict[str, Dict[str, Any]]) -> None:
+        _atomic_write_text(PLUGIN_STORE_STATE_FILE, json.dumps(state, indent=2))
+
+    @staticmethod
+    def _github_headers(token: str = "") -> Dict[str, str]:
+        tok = (token or os.environ.get("GITHUB_TOKEN", "") or os.environ.get("GH_TOKEN", "")).strip()
+        hdrs = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"thule-cli/{__version__}",
+        }
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        return hdrs
+
+    @staticmethod
+    def _normalize_entry(item: Dict[str, Any], repo_label: str, branch: str) -> Optional[Dict[str, Any]]:
+        if not isinstance(item, dict):
+            return None
+        raw_slug = str(item.get("slug") or item.get("id") or item.get("name") or "").strip()
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_slug).strip("_").lower()
+        if not slug:
+            return None
+        files = item.get("files")
+        path = str(item.get("path") or "").strip()
+        if isinstance(files, list) and files:
+            norm_files = [str(f).lstrip("/") for f in files if str(f).strip()]
+        elif path:
+            norm_files = [path.lstrip("/")]
+        else:
+            norm_files = [f"plugins/{slug}.py"]
+        return {
+            "slug": slug,
+            "name": str(item.get("name") or slug),
+            "version": str(item.get("version") or "0.1.0"),
+            "author": str(item.get("author") or "Community"),
+            "description": str(item.get("description") or "No description provided."),
+            "path": path or norm_files[0],
+            "files": norm_files,
+            "sha256": str(item.get("sha256") or "").strip().lower(),
+            "tags": list(item.get("tags") or []),
+            "min_thule_version": str(item.get("min_thule_version") or ""),
+            "dependencies": list(item.get("dependencies") or []),
+            "homepage": str(item.get("homepage") or ""),
+            "repo": repo_label,
+            "branch": branch,
+        }
+
+    def fetch_catalog(
+        self,
+        repo_spec: str,
+        branch: str = "main",
+        token: str = "",
+        force: bool = False,
+        timeout: float = 15.0,
+    ) -> Tuple[bool, List[Dict[str, Any]], str]:
+        parsed = self.parse_repo_spec(repo_spec, branch)
+        if parsed["kind"] == "none":
+            self._last_error = "No GitHub plugin store repository configured."
+            return False, [], self._last_error
+        if parsed["kind"] == "invalid":
+            self._last_error = f"Invalid repository format: '{repo_spec}'. Use 'owner/repo' or GitHub URL."
+            return False, [], self._last_error
+
+        cache_key = parsed["label"]
+        if not force and cache_key == self._catalog_repo_key and (time.time() - self._catalog_fetched_at) < 120:
+            return True, list(self._catalog_cache), f"Loaded {len(self._catalog_cache)} plugins (cached)"
+
+        entries: List[Dict[str, Any]] = []
+        if parsed["kind"] == "local":
+            root: Path = parsed["path"]
+            if not root.exists():
+                self._last_error = f"Local plugin store path does not exist: {root}"
+                return False, [], self._last_error
+            manifest_found = False
+            for cand in (root / "registry.json", root / "plugins.json", root / ".thule-store" / "registry.json"):
+                if cand.is_file():
+                    try:
+                        data = json.loads(cand.read_text(encoding="utf-8"))
+                        raw_list = data.get("plugins", data) if isinstance(data, dict) else data
+                        if isinstance(raw_list, list):
+                            for it in raw_list:
+                                norm = self._normalize_entry(it, parsed["label"], parsed["branch"])
+                                if norm:
+                                    entries.append(norm)
+                            manifest_found = True
+                            break
+                    except Exception as exc:
+                        self._last_error = f"Failed to parse {cand.name}: {exc}"
+                        return False, [], self._last_error
+            if not manifest_found:
+                for sub in (root / "plugins", root / "Plugins", root):
+                    if not sub.is_dir():
+                        continue
+                    for pyf in sorted(sub.glob("*.py")):
+                        if pyf.name.startswith("_"):
+                            continue
+                        rel = str(pyf.relative_to(root)).replace("\\", "/")
+                        meta = _extract_plugin_meta_static(pyf.read_text(encoding="utf-8"))
+                        norm = self._normalize_entry(
+                            {**meta, "slug": meta.get("slug") or pyf.stem, "path": rel, "files": [rel]},
+                            parsed["label"],
+                            parsed["branch"],
+                        )
+                        if norm and not any(e["slug"] == norm["slug"] for e in entries):
+                            entries.append(norm)
+                    if entries:
+                        break
+            self._catalog_cache = entries
+            self._catalog_repo_key = cache_key
+            self._catalog_fetched_at = time.time()
+            self._last_error = ""
+            return True, list(entries), f"Fetched {len(entries)} plugins from local store"
+
+        # GitHub remote fetch
+        owner = parsed["owner"]
+        repo = parsed["repo"]
+        br = parsed["branch"]
+        hdrs = self._github_headers(token)
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                manifest_found = False
+                for rel_idx in ("registry.json", "plugins.json", ".thule-store/registry.json"):
+                    raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{br}/{rel_idx}"
+                    r = client.get(raw_url, headers=hdrs)
+                    if r.status_code == 200:
+                        data = r.json()
+                        raw_list = data.get("plugins", data) if isinstance(data, dict) else data
+                        if isinstance(raw_list, list):
+                            for it in raw_list:
+                                norm = self._normalize_entry(it, parsed["label"], br)
+                                if norm:
+                                    entries.append(norm)
+                            manifest_found = True
+                            break
+
+                if not manifest_found:
+                    for folder_name in ("plugins", "Plugins", ""):
+                        api_url = (
+                            f"https://api.github.com/repos/{owner}/{repo}/contents/{folder_name}?ref={br}"
+                            if folder_name
+                            else f"https://api.github.com/repos/{owner}/{repo}/contents?ref={br}"
+                        )
+                        r = client.get(api_url, headers=hdrs)
+                        if r.status_code != 200:
+                            continue
+                        items = r.json()
+                        if not isinstance(items, list):
+                            continue
+                        for item in items:
+                            if not isinstance(item, dict):
+                                continue
+                            iname = str(item.get("name") or "")
+                            itype = str(item.get("type") or "")
+                            ipath = str(item.get("path") or "")
+                            if itype == "file" and iname.endswith(".py") and not iname.startswith("_"):
+                                slug = Path(iname).stem
+                                meta: Dict[str, Any] = {}
+                                dl_url = item.get("download_url") or f"https://raw.githubusercontent.com/{owner}/{repo}/{br}/{ipath}"
+                                try:
+                                    rf = client.get(dl_url, headers=hdrs)
+                                    if rf.status_code == 200:
+                                        meta = _extract_plugin_meta_static(rf.text)
+                                except Exception:
+                                    pass
+                                norm = self._normalize_entry(
+                                    {**meta, "slug": meta.get("slug") or slug, "path": ipath, "files": [ipath]},
+                                    parsed["label"],
+                                    br,
+                                )
+                                if norm and not any(e["slug"] == norm["slug"] for e in entries):
+                                    entries.append(norm)
+                        if entries:
+                            break
+        except Exception as exc:
+            self._last_error = f"GitHub fetch failed: {exc}"
+            return False, [], self._last_error
+
+        self._catalog_cache = entries
+        self._catalog_repo_key = cache_key
+        self._catalog_fetched_at = time.time()
+        self._last_error = ""
+        return True, list(entries), f"Fetched {len(entries)} plugins from {parsed['label']}"
+
+    def _download_file_bytes(
+        self,
+        parsed_repo: Dict[str, Any],
+        rel_file: str,
+        token: str = "",
+        timeout: float = 20.0,
+    ) -> bytes:
+        clean_rel = rel_file.lstrip("/")
+        if ".." in Path(clean_rel).parts:
+            raise ValueError(f"Unsafe plugin file path: {rel_file}")
+        if parsed_repo["kind"] == "local":
+            src = (parsed_repo["path"] / clean_rel).resolve()
+            if not src.is_file():
+                raise FileNotFoundError(f"Store file not found: {src}")
+            return src.read_bytes()
+        owner = parsed_repo["owner"]
+        repo = parsed_repo["repo"]
+        br = parsed_repo["branch"]
+        url = f"https://raw.githubusercontent.com/{owner}/{repo}/{br}/{clean_rel}"
+        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            resp = client.get(url, headers=self._github_headers(token))
+            resp.raise_for_status()
+            return resp.content
+
+    def install_plugin(
+        self,
+        entry: Dict[str, Any],
+        repo_spec: str,
+        branch: str = "main",
+        token: str = "",
+    ) -> Tuple[bool, str]:
+        parsed = self.parse_repo_spec(repo_spec, branch)
+        if parsed["kind"] not in ("github", "local"):
+            return False, f"Invalid store repository: {repo_spec}"
+
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(entry.get("slug") or "")).strip("_").lower()
+        if not slug:
+            return False, "Invalid plugin slug."
+        files = list(entry.get("files") or [entry.get("path") or f"plugins/{slug}.py"])
+        PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+
+        downloaded: List[Tuple[str, bytes]] = []
+        hasher = hashlib.sha256()
+        try:
+            for rf in files:
+                raw_bytes = self._download_file_bytes(parsed, rf, token=token)
+                downloaded.append((rf, raw_bytes))
+                hasher.update(raw_bytes)
+        except Exception as exc:
+            return False, f"Download failed for '{slug}': {exc}"
+
+        computed_sha = hasher.hexdigest()
+        expected_sha = str(entry.get("sha256") or "").strip().lower()
+        if expected_sha and computed_sha != expected_sha:
+            return False, f"SHA-256 checksum mismatch for '{slug}' (expected {expected_sha[:12]}, got {computed_sha[:12]})."
+
+        try:
+            if len(downloaded) == 1 and downloaded[0][0].endswith(".py") and not Path(downloaded[0][0]).name == "__init__.py":
+                target = PLUGINS_DIR / f"{slug}.py"
+                _atomic_write_text(target, downloaded[0][1].decode("utf-8"))
+                installed_path = str(target)
+            else:
+                pkg_dir = PLUGINS_DIR / slug
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                common_prefix = os.path.commonpath([f for f, _ in downloaded]) if len(downloaded) > 1 else str(Path(downloaded[0][0]).parent)
+                for rf, raw_bytes in downloaded:
+                    rel_inner = os.path.relpath(rf, common_prefix) if common_prefix and common_prefix != "." else Path(rf).name
+                    if rel_inner.startswith(".."):
+                        rel_inner = Path(rf).name
+                    dst = pkg_dir / rel_inner
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw_bytes)
+                installed_path = str(pkg_dir)
+        except Exception as exc:
+            return False, f"Failed writing plugin '{slug}': {exc}"
+
+        state = self.load_state()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        prev = state.get(slug, {})
+        state[slug] = {
+            "slug": slug,
+            "name": entry.get("name", slug),
+            "version": entry.get("version", "0.1.0"),
+            "author": entry.get("author", "Community"),
+            "description": entry.get("description", ""),
+            "repo": parsed["label"],
+            "branch": parsed["branch"],
+            "files": files,
+            "sha256": computed_sha,
+            "installed_path": installed_path,
+            "installed_at": prev.get("installed_at", now_iso),
+            "updated_at": now_iso,
+        }
+        self.save_state(state)
+        return True, f"Installed {entry.get('name', slug)} v{entry.get('version', '0.1.0')}"
+
+    def check_updates(
+        self,
+        catalog: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Return dict of {slug: {installed_version, available_version, entry, reason}} for updatable plugins."""
+        cat = catalog if catalog is not None else self._catalog_cache
+        by_slug = {e["slug"]: e for e in cat if isinstance(e, dict) and e.get("slug")}
+        state = self.load_state()
+        updates: Dict[str, Dict[str, Any]] = {}
+        for slug, pmeta in PLUGIN_REGISTRY.plugins.items():
+            remote = by_slug.get(slug)
+            if not remote:
+                continue
+            inst_ver = str(pmeta.get("version") or state.get(slug, {}).get("version") or "0.0.0")
+            rem_ver = str(remote.get("version") or "0.0.0")
+            cmp_res = compare_versions(inst_ver, rem_ver)
+            inst_sha = str(state.get(slug, {}).get("sha256") or "").lower()
+            rem_sha = str(remote.get("sha256") or "").lower()
+            if cmp_res < 0:
+                updates[slug] = {
+                    "installed_version": inst_ver,
+                    "available_version": rem_ver,
+                    "entry": remote,
+                    "reason": f"v{inst_ver} -> v{rem_ver}",
+                }
+            elif cmp_res == 0 and inst_sha and rem_sha and inst_sha != rem_sha:
+                updates[slug] = {
+                    "installed_version": inst_ver,
+                    "available_version": rem_ver,
+                    "entry": remote,
+                    "reason": "checksum changed",
+                }
+        return updates
+
+    def update_plugin(
+        self,
+        slug: str,
+        entry: Dict[str, Any],
+        repo_spec: str,
+        branch: str = "main",
+        token: str = "",
+        disabled_plugins: Optional[List[str]] = None,
+    ) -> Tuple[bool, str]:
+        """Update an installed plugin with automatic backup and rollback if the new version fails to load."""
+        pmeta = PLUGIN_REGISTRY.plugins.get(slug)
+        backup_dir: Optional[Path] = None
+        orig_target: Optional[Path] = None
+        orig_was_dir = False
+
+        if pmeta and pmeta.get("path"):
+            p = Path(pmeta["path"])
+            orig_target = p.parent if pmeta.get("is_package") else p
+            if orig_target.exists():
+                backup_dir = Path(tempfile.mkdtemp(prefix=f"thule_plugbak_{slug}_"))
+                if orig_target.is_dir():
+                    orig_was_dir = True
+                    shutil.copytree(orig_target, backup_dir / orig_target.name)
+                else:
+                    shutil.copy2(orig_target, backup_dir / orig_target.name)
+
+        ok, msg = self.install_plugin(entry, repo_spec, branch=branch, token=token)
+        if not ok:
+            if backup_dir and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            return False, msg
+
+        PLUGIN_REGISTRY.reload(disabled_plugins)
+        if slug in PLUGIN_REGISTRY.errors:
+            load_err = PLUGIN_REGISTRY.errors[slug]
+            # Roll back to previous working version
+            if backup_dir and orig_target:
+                try:
+                    if orig_target.exists():
+                        if orig_target.is_dir():
+                            shutil.rmtree(orig_target, ignore_errors=True)
+                        else:
+                            orig_target.unlink(missing_ok=True)
+                    saved = backup_dir / orig_target.name
+                    if orig_was_dir and saved.is_dir():
+                        shutil.copytree(saved, orig_target)
+                    elif saved.is_file():
+                        shutil.copy2(saved, orig_target)
+                    PLUGIN_REGISTRY.reload(disabled_plugins)
+                except Exception:
+                    pass
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            return False, f"Update failed to load ({load_err}); rolled back to previous version."
+
+        if backup_dir and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return True, f"Updated {entry.get('name', slug)} to v{entry.get('version', '0.1.0')}"
+
+    def uninstall_plugin(self, slug: str, disabled_plugins: Optional[List[str]] = None) -> Tuple[bool, str]:
+        pmeta = PLUGIN_REGISTRY.plugins.get(slug)
+        removed_any = False
+        if pmeta and pmeta.get("path"):
+            p = Path(pmeta["path"])
+            target = p.parent if pmeta.get("is_package") else p
+            if target.exists():
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+                removed_any = True
+        else:
+            for cand in (PLUGINS_DIR / f"{slug}.py", PLUGINS_DIR / slug):
+                if cand.exists():
+                    if cand.is_dir():
+                        shutil.rmtree(cand)
+                    else:
+                        cand.unlink()
+                    removed_any = True
+
+        state = self.load_state()
+        if slug in state:
+            del state[slug]
+            self.save_state(state)
+
+        PLUGIN_REGISTRY.reload(disabled_plugins)
+        if removed_any:
+            return True, f"Uninstalled plugin '{slug}'"
+        return False, f"Plugin '{slug}' files not found."
+
+
+PLUGIN_STORE = PluginStoreManager()
 
 
 
@@ -2252,6 +3485,11 @@ def run_lifecycle_hooks(event: str, payload: Dict[str, Any]) -> tuple[bool, str]
                 feedback.append(proc.stdout.strip())
         except Exception as exc:
             feedback.append(f"[hook {event} error: {exc}]")
+    ok_plugin, plugin_fb = PLUGIN_REGISTRY.run_plugin_hooks(event, payload)
+    if not ok_plugin:
+        return False, plugin_fb
+    if plugin_fb:
+        feedback.append(plugin_fb)
     return True, "\n".join(feedback)
 
 
@@ -2484,6 +3722,9 @@ def load_agents_and_workflows() -> Tuple[Dict[str, AgentDef], Dict[str, Workflow
                     agents[valid["name"]] = AgentDef(**valid)
             except Exception as exc:
                 print(f"[thule] Warning: failed to parse {p}: {exc}", file=sys.stderr)
+    for wf_name, wf_def in PLUGIN_REGISTRY.workflows.items():
+        if wf_name not in workflows:
+            workflows[wf_name] = wf_def
     return agents, workflows
 
 
@@ -2934,7 +4175,11 @@ TOOL_DEFINITIONS = [
 
 
 def get_all_tabs() -> List[str]:
-    return list(TABS) + [t for t in PLUGIN_REGISTRY.tabs.keys() if t not in TABS]
+    plugin_tabs = sorted(
+        (spec for slug, spec in PLUGIN_REGISTRY.tabs.items() if slug not in TABS),
+        key=lambda s: (s.priority, s.name),
+    )
+    return list(TABS) + [s.name for s in plugin_tabs]
 
 
 def get_all_tool_definitions(
@@ -3118,8 +4363,10 @@ class LocalAICLI:
         seed_defaults()
         self.console = Console()
         self.config = Config.load()
+        PLUGIN_REGISTRY.bind_cli(self)
         PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
         MCP_MANAGER.reload()
+        self._pending_halt_result: Optional[PluginToolResult] = None
         self.active_tab = "prompt"
         self.chat_items: List[Any] = []
         self.thoughts: List[str] = []
@@ -5630,24 +6877,163 @@ class LocalAICLI:
             self.active_tab = "mcp"
             return True
         if cmd == "/plugins":
+            arg_str = text[len(cmd):].strip()
+            parts_p = arg_str.split(None, 1) if arg_str else []
+            sub = parts_p[0].lower() if parts_p else ""
+            rest = parts_p[1].strip() if len(parts_p) > 1 else ""
+
+            if sub in ("store", "manage", "browse"):
+                with self._alt_screen_overlay(enable_mouse=True):
+                    self.run_plugin_store(initial_section="manage" if sub == "manage" else None)
+                return True
+            if sub in ("config", "configure"):
+                with self._alt_screen_overlay(enable_mouse=True):
+                    self._run_configure_plugins(initial_slug=rest or None)
+                return True
+            if sub == "repo":
+                if not rest:
+                    self.chat_items.append(
+                        f"[bold]Plugin Store Repo:[/] {self.config.plugin_store_repo or '(not set)'} "
+                        f"[dim](branch: {self.config.plugin_store_branch or 'main'})[/]"
+                    )
+                else:
+                    self.config.plugin_store_repo = rest
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Plugin Store repo set to: {rest}[/]")
+                return True
+            if sub in ("check-updates", "updates"):
+                ok_c, cat, msg_c = PLUGIN_STORE.fetch_catalog(
+                    self.config.plugin_store_repo,
+                    branch=self.config.plugin_store_branch,
+                    token=self.config.plugin_store_token,
+                    force=True,
+                )
+                if not ok_c:
+                    self.chat_items.append(f"[{self.colors['err']}]{msg_c}[/]")
+                    return True
+                upds = PLUGIN_STORE.check_updates(cat)
+                if not upds:
+                    self.chat_items.append(f"[{self.colors['ok']}]All {len(PLUGIN_REGISTRY.plugins)} installed plugins are up to date.[/]")
+                else:
+                    ulines = [f"[bold {self.colors['warn']}]Available Plugin Updates ({len(upds)})[/]"]
+                    for uslug, uinfo in upds.items():
+                        ulines.append(f"  • [bold]{uslug}[/]: {uinfo['reason']}")
+                    ulines.append("[dim]Run /plugins update all or open Settings -> Plugin Store to update.[/]")
+                    self.chat_items.append("\n".join(ulines))
+                return True
+            if sub == "install":
+                if not rest:
+                    self.chat_items.append(f"[{self.colors['warn']}]Usage: /plugins install <slug>[/]")
+                    return True
+                ok_c, cat, msg_c = PLUGIN_STORE.fetch_catalog(
+                    self.config.plugin_store_repo,
+                    branch=self.config.plugin_store_branch,
+                    token=self.config.plugin_store_token,
+                    force=True,
+                )
+                if not ok_c:
+                    self.chat_items.append(f"[{self.colors['err']}]{msg_c}[/]")
+                    return True
+                entry = next((e for e in cat if e["slug"] == rest.lower()), None)
+                if not entry:
+                    self.chat_items.append(f"[{self.colors['err']}]Plugin '{rest}' not found in store catalog.[/]")
+                    return True
+                ok_i, msg_i = PLUGIN_STORE.install_plugin(
+                    entry,
+                    self.config.plugin_store_repo,
+                    branch=self.config.plugin_store_branch,
+                    token=self.config.plugin_store_token,
+                )
+                PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+                col = self.colors["ok"] if ok_i else self.colors["err"]
+                self.chat_items.append(f"[{col}]{msg_i}[/]")
+                return True
+            if sub == "update":
+                ok_c, cat, msg_c = PLUGIN_STORE.fetch_catalog(
+                    self.config.plugin_store_repo,
+                    branch=self.config.plugin_store_branch,
+                    token=self.config.plugin_store_token,
+                    force=True,
+                )
+                if not ok_c:
+                    self.chat_items.append(f"[{self.colors['err']}]{msg_c}[/]")
+                    return True
+                upds = PLUGIN_STORE.check_updates(cat)
+                targets = list(upds.keys()) if (not rest or rest.lower() == "all") else [rest.lower()]
+                if not targets:
+                    self.chat_items.append(f"[{self.colors['ok']}]No plugin updates available.[/]")
+                    return True
+                out_lines: List[str] = []
+                for tslug in targets:
+                    entry = (upds.get(tslug) or {}).get("entry") or next((e for e in cat if e["slug"] == tslug), None)
+                    if not entry:
+                        out_lines.append(f"[{self.colors['err']}]Plugin '{tslug}' not found in store.[/]")
+                        continue
+                    ok_u, msg_u = PLUGIN_STORE.update_plugin(
+                        tslug,
+                        entry,
+                        self.config.plugin_store_repo,
+                        branch=self.config.plugin_store_branch,
+                        token=self.config.plugin_store_token,
+                        disabled_plugins=self.config.disabled_plugins,
+                    )
+                    out_lines.append(f"[{self.colors['ok'] if ok_u else self.colors['err']}]{msg_u}[/]")
+                self.chat_items.append("\n".join(out_lines))
+                return True
+            if sub == "uninstall":
+                if not rest:
+                    self.chat_items.append(f"[{self.colors['warn']}]Usage: /plugins uninstall <slug>[/]")
+                    return True
+                ok_u, msg_u = PLUGIN_STORE.uninstall_plugin(rest.lower(), disabled_plugins=self.config.disabled_plugins)
+                if rest.lower() in self.config.disabled_plugins:
+                    self.config.disabled_plugins.remove(rest.lower())
+                    self.config.save()
+                self.chat_items.append(f"[{self.colors['ok'] if ok_u else self.colors['err']}]{msg_u}[/]")
+                return True
+            if sub in ("enable", "disable") and rest:
+                slug_t = rest.lower()
+                if sub == "disable" and slug_t not in self.config.disabled_plugins:
+                    self.config.disabled_plugins.append(slug_t)
+                elif sub == "enable" and slug_t in self.config.disabled_plugins:
+                    self.config.disabled_plugins.remove(slug_t)
+                self.config.save()
+                PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+                self.chat_items.append(f"[{self.colors['ok']}]{sub.capitalize()}d plugin '{slug_t}'.[/]")
+                return True
+
             PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
             if not PLUGIN_REGISTRY.plugins:
                 if self.chat_items:
                     self.chat_items.append(Rule(style="dim"))
-                self.chat_items.append(f"[dim]No plugins installed in {PLUGINS_DIR} or .thule/Plugins. Try /create plugin <desc>[/]")
+                self.chat_items.append(
+                    f"[dim]No plugins installed in {PLUGINS_DIR} or .thule/Plugins. "
+                    f"Open Settings -> Plugin Store or run /plugins store.[/]"
+                )
             else:
-                lines = ["[bold]Loaded Thule Plugins[/]"]
+                lines = ["[bold]Loaded Thule Plugins[/] [dim](run /plugins store to manage, install & configure)[/]"]
                 for slug, meta in PLUGIN_REGISTRY.plugins.items():
                     st = "ON" if meta.get("enabled") else "OFF"
+                    ver = meta.get("version", "0.1.0")
+                    auth = meta.get("author", "Unknown")
                     err = f" [red](ERR: {PLUGIN_REGISTRY.errors[slug]})[/]" if slug in PLUGIN_REGISTRY.errors else ""
-                    lines.append(f"  [{st}] [bold]{slug}[/] — {meta.get('description', '')}{err}")
+                    lines.append(f"  [{st}] [bold]{meta.get('name', slug)}[/] [dim]({slug} v{ver} by {auth})[/] — {meta.get('description', '')}{err}")
                 self.chat_items.append("\n".join(lines))
             return True
         if cmd in PLUGIN_REGISTRY.commands:
             spec = PLUGIN_REGISTRY.commands[cmd]
             arg_str = text[len(cmd):].strip()
             try:
-                out = spec.handler(arg_str)
+                api = PLUGIN_REGISTRY.get_api(spec.plugin)
+                sig = inspect.signature(spec.handler)
+                n_p = len(sig.parameters)
+                if n_p >= 3:
+                    out = spec.handler(arg_str, api, self)
+                elif n_p == 2:
+                    out = spec.handler(arg_str, api)
+                else:
+                    out = spec.handler(arg_str)
+                if asyncio.iscoroutine(out):
+                    out = asyncio.run(out)
                 if out:
                     self.chat_items.append(f"[{self.colors['ok']}]{cmd}[/]\n{out}")
             except Exception as exc:
@@ -7462,9 +8848,9 @@ class LocalAICLI:
                 "- Use `manage_tasks` to track multi-step progress and `delegate_subagent` for isolated sub-investigations.\n"
                 "- Use `get_documentation` and `get_skill` whenever you need to check Thule specs, guidelines, or domain skills during a task.\n"
                 "- When asked to generate or create an agent, workflow, theme, plugin, or skill, consult Thule documentation (via `get_documentation` or reading `docs/`) and use `create_agent`, `create_workflow`, `create_theme`, `create_plugin`, or `create_skill` (which creates Claude-compatible `SKILL.md` packages). Always adhere strictly to the schema, lifecycle, and best practices.\n"
-                "- PLUGIN SDK: Plugins are Python files in `~/.local_ai_cli/Plugins/<name>.py` defining `PLUGIN_META = {\"name\": ..., \"version\": \"0.1.0\", \"description\": ...}` "
-                "and `def register(api):` which calls `api.register_tool(name, description, parameters, handler)`, "
-                "`api.register_command(name, description, handler)`, `api.register_hook(event, handler, matcher=\"\")`, and `api.register_tab(name, title, render_fn, on_key=None)`."
+                "- PLUGIN SDK: Plugins are Python files in `~/.local_ai_cli/Plugins/<name>.py` (or `<name>/plugin.py` packages) defining `PLUGIN_META = {\"name\": ..., \"version\": \"0.1.0\", \"author\": ..., \"description\": ...}` "
+                "and `def register(api):` which supports `api.register_tool(..., halts_generation=False)`, `api.register_setting(...)`, `api.register_command(...)`, "
+                "`api.register_hook(...)`, `api.register_tab(...)`, `api.register_workflow_step_type(...)`, `api.register_workflow_condition(...)`, `api.register_workflow_hook(...)`, and `api.register_workflow(...)`."
             ),
         ]
         if web_policy_block:
@@ -7523,6 +8909,9 @@ class LocalAICLI:
                 f"{catalog_lines}\n"
                 "- Call `get_documentation(topic=...)` for Thule specs: agents, themes, workflows, plugins, hooks, commands, skills, configuration."
             )
+        plugin_additions = PLUGIN_REGISTRY.get_prompt_additions(agent, inline_skills, self)
+        if plugin_additions:
+            parts.append("\n--- PLUGIN CONTEXT ---\n" + "\n\n".join(plugin_additions))
         t_lvl = (getattr(self.config, "thinking_level", "medium") or "medium").lower()
         if t_lvl == "off":
             parts.append("\nReasoning depth: OFF — respond directly and concisely without internal deliberation.")
@@ -8302,13 +9691,57 @@ class LocalAICLI:
 
         if fn_name in PLUGIN_REGISTRY.tools:
             spec = PLUGIN_REGISTRY.tools[fn_name]
+            if spec.requires_approval:
+                arg_preview = json.dumps(args)[:120]
+                decision = self.ask_approval(f"plugin:{spec.plugin}.{fn_name}({arg_preview})", f"plugin:{spec.plugin}:{fn_name}")
+                if decision == "deny":
+                    self._append_tool_activity("Ran", f"{spec.plugin}.{fn_name}", failed=True)
+                    append_history({"time": ts, "agent": agent_label, "status": "DENIED", "cmd": f"{fn_name} {arg_preview}", "out": ""})
+                    return f"User denied plugin tool '{fn_name}'."
             try:
-                res = spec.handler(args)
+                api = PLUGIN_REGISTRY.get_api(spec.plugin)
+                sig = inspect.signature(spec.handler)
+                n_params = len(sig.parameters)
+                if n_params >= 3:
+                    res = spec.handler(args, api, self)
+                elif n_params == 2:
+                    res = spec.handler(args, api)
+                else:
+                    res = spec.handler(args)
                 if asyncio.iscoroutine(res):
                     res = await res
-                self.chat_items.append(f"[dim]plugin:{spec.plugin}.{fn_name}[/]")
-                return str(res)
+
+                halt_flag = bool(spec.halts_generation)
+                display_obj: Optional[Any] = None
+                metadata: Dict[str, Any] = {}
+                if isinstance(res, PluginToolResult):
+                    out_str = str(res.output)
+                    halt_flag = bool(res.halt_generation) or halt_flag
+                    display_obj = res.display
+                    metadata = dict(res.metadata or {})
+                elif isinstance(res, dict) and ("halt_generation" in res or "output" in res):
+                    out_str = str(res.get("output", ""))
+                    halt_flag = bool(res.get("halt_generation", halt_flag))
+                    display_obj = res.get("display")
+                    metadata = dict(res.get("metadata") or {})
+                else:
+                    out_str = str(res)
+
+                self._append_tool_activity("Ran", f"plugin:{spec.plugin}.{fn_name}", failed=False, detail=out_str[:200])
+                run_lifecycle_hooks(
+                    "PostToolUse",
+                    {"tool_name": fn_name, "plugin": spec.plugin, "args": args, "result": out_str[:1000]},
+                )
+                if halt_flag:
+                    self._pending_halt_result = PluginToolResult(
+                        output=out_str,
+                        halt_generation=True,
+                        display=display_obj,
+                        metadata={**metadata, "plugin": spec.plugin, "tool": fn_name},
+                    )
+                return out_str
             except Exception as exc:
+                self._append_tool_activity("Ran", f"plugin:{spec.plugin}.{fn_name}", failed=True, detail=str(exc))
                 return f"Plugin tool '{fn_name}' error: {exc}"
 
         if MCP_MANAGER.has_tool(fn_name):
@@ -8360,15 +9793,25 @@ class LocalAICLI:
             self.chat_items.append(
                 f"[{self.colors['grad_start']}]running workflow:[/] [bold]{wf.name}[/] ({len(wf.steps)} steps)"
             )
-            step_outputs: Dict[str, str] = {}
-            prev_output = ""
-            accumulated_context = f"Original User Goal:\n{clean_text}"
+            wf_ctx = WorkflowContext(
+                workflow=wf,
+                goal=clean_text,
+                step_outputs={},
+                prev_output="",
+                state={},
+                accumulated_context=f"Original User Goal:\n{clean_text}",
+                cli=self,
+            )
+
+            await PLUGIN_REGISTRY.run_workflow_hooks("BeforeWorkflow", wf_ctx)
+            if wf_ctx.halted:
+                self.chat_items.append(
+                    f"[{self.colors['warn']}]Workflow '{wf.name}' halted before start: {wf_ctx.halt_reason or 'stopped by plugin'}[/]"
+                )
+                return
 
             def _render_tpl(text: str) -> str:
-                out = text.replace("{{goal}}", clean_text).replace("{{prev}}", prev_output)
-                for sid, sval in step_outputs.items():
-                    out = out.replace(f"{{{{steps.{sid}}}}}", sval)
-                return out
+                return wf_ctx.render_template(text)
 
             def _eval_when(expr: str) -> bool:
                 cond = _render_tpl(expr).strip()
@@ -8378,17 +9821,42 @@ class LocalAICLI:
                 if neg:
                     cond = cond[1:].strip()
                 res = True
+                if ":" in cond:
+                    cname, carg = cond.split(":", 1)
+                    cname_l = cname.strip().lower()
+                    if cname_l in PLUGIN_REGISTRY.workflow_conditions:
+                        cspec = PLUGIN_REGISTRY.workflow_conditions[cname_l]
+                        try:
+                            capi = PLUGIN_REGISTRY.get_api(cspec.plugin)
+                            csig = inspect.signature(cspec.evaluator)
+                            if len(csig.parameters) >= 3:
+                                res = bool(cspec.evaluator(carg.strip(), wf_ctx, capi))
+                            elif len(csig.parameters) == 2:
+                                res = bool(cspec.evaluator(carg.strip(), wf_ctx))
+                            else:
+                                res = bool(cspec.evaluator(carg.strip()))
+                            return (not res) if neg else res
+                        except Exception:
+                            res = False
+                            return (not res) if neg else res
                 if cond.startswith("contains:"):
                     needle = cond.split(":", 1)[1].strip()
-                    res = needle.lower() in prev_output.lower()
+                    res = needle.lower() in wf_ctx.prev_output.lower()
                 elif cond.startswith("regex:"):
                     pat = cond.split(":", 1)[1].strip()
-                    res = bool(re.search(pat, prev_output, re.IGNORECASE | re.MULTILINE))
+                    res = bool(re.search(pat, wf_ctx.prev_output, re.IGNORECASE | re.MULTILINE))
                 elif cond.startswith("equals:"):
                     val = cond.split(":", 1)[1].strip()
-                    res = prev_output.strip().lower() == val.lower()
+                    res = wf_ctx.prev_output.strip().lower() == val.lower()
+                elif cond.startswith("state:"):
+                    s_expr = cond.split(":", 1)[1].strip()
+                    if "=" in s_expr:
+                        sk, sv = s_expr.split("=", 1)
+                        res = str(wf_ctx.state.get(sk.strip(), "")).lower() == sv.strip().lower()
+                    else:
+                        res = bool(wf_ctx.state.get(s_expr))
                 else:
-                    res = cond.lower() in prev_output.lower()
+                    res = cond.lower() in wf_ctx.prev_output.lower()
                 return (not res) if neg else res
 
             id_to_idx = {(st.id or f"step_{i+1}"): i for i, st in enumerate(wf.steps)}
@@ -8397,8 +9865,9 @@ class LocalAICLI:
             exec_num = 0
             max_hops = max(12, len(wf.steps) * 4)
 
-            while 0 <= cur < len(wf.steps) and exec_num < max_hops:
+            while 0 <= cur < len(wf.steps) and exec_num < max_hops and not wf_ctx.halted:
                 step = wf.steps[cur]
+                wf_ctx.current_step_index = cur
                 step_id = step.id or f"step_{cur + 1}"
                 if step.when and not _eval_when(step.when):
                     self.chat_items.append(
@@ -8407,52 +9876,183 @@ class LocalAICLI:
                     cur += 1
                     continue
 
+                rendered_instr = _render_tpl(step.instruction)
+                before_res = await PLUGIN_REGISTRY.run_workflow_hooks(
+                    "BeforeStep",
+                    wf_ctx,
+                    {"step": step, "step_id": step_id, "instruction": rendered_instr},
+                )
+                skip_step = False
+                override_next = ""
+                for br in before_res:
+                    if br.get("halt"):
+                        wf_ctx.halt(str(br.get("reason") or "halted by BeforeStep hook"))
+                        break
+                    if br.get("skip"):
+                        skip_step = True
+                    if br.get("instruction"):
+                        rendered_instr = str(br["instruction"])
+                    if br.get("next_step"):
+                        override_next = str(br["next_step"])
+                if wf_ctx.halted:
+                    break
+                if skip_step:
+                    self.chat_items.append(f"[dim][skip {cur + 1}/{len(wf.steps)} ({step_id}) — skipped by plugin hook][/]")
+                    cur = id_to_idx[override_next] if override_next in id_to_idx else cur + 1
+                    continue
+
                 exec_num += 1
                 visit_counts[cur] = visit_counts.get(cur, 0) + 1
-                base_agent = agents.get(step.agent) or agents.get("default") or AgentDef(
-                    name=step.agent,
-                    description="",
-                    system_prompt="You are a helpful local assistant.",
-                )
-                step_prov = (step.provider or "").strip().lower()
-                step_mod = (step.model or "").strip()
-                if ":" in step_mod and step_mod.split(":", 1)[0].lower() in KNOWN_PROVIDERS:
-                    step_prov, step_mod = step_mod.split(":", 1)[0].lower(), step_mod.split(":", 1)[1].strip()
-                if step_prov or step_mod or step.base_url or step.api_key:
-                    agent = AgentDef(
-                        name=base_agent.name,
-                        description=base_agent.description,
-                        system_prompt=base_agent.system_prompt,
-                        provider=step_prov or base_agent.provider,
-                        base_url=(step.base_url or "").strip() or base_agent.base_url,
-                        api_key=(step.api_key or "").strip() or base_agent.api_key,
-                        model=step_mod or base_agent.model,
-                        skills=list(base_agent.skills),
-                    )
-                else:
-                    agent = base_agent
-                prov, _, _, mod = self.resolve_endpoint(agent)
-                rendered_instr = _render_tpl(step.instruction)
-                self.chat_items.append(
-                    f"\n[bold {self.colors['warn']}][step {cur + 1}/{len(wf.steps)} '{step_id}' -> {agent.name} ({prov}:{mod})][/] "
-                    f"[dim]{rendered_instr}[/]"
-                )
-                step_prompt = (
-                    f"{accumulated_context}\n\n"
-                    f"--- YOUR STEP ('{step_id}' as '{agent.name}') ---\n"
-                    f"{rendered_instr}"
-                )
-                step_messages = [
-                    {"role": "system", "content": self.build_system_prompt(agent, inline_skills)},
-                    {"role": "user", "content": step_prompt},
-                ]
-                step_output = await self.run_single_agent(agent, step_messages, label=agent.name)
-                prev_output = step_output
-                step_outputs[step_id] = step_output
-                accumulated_context += f"\n\n--- Output from Step '{step_id}' ({agent.name}) ---\n{step_output}"
+                step_output = ""
+                custom_status = ""
+                custom_next = override_next
+                append_ctx = True
 
-                failed = bool(re.search(r"\b(FAIL|FAILED|ERROR)\b", step_output))
-                target = (step.on_fail if failed else step.on_pass) or step.next
+                step_type_l = (step.step_type or "agent").strip().lower()
+                try:
+                    if step.parallel:
+                        self.chat_items.append(
+                            f"\n[bold {self.colors['warn']}][step {cur + 1}/{len(wf.steps)} '{step_id}' -> parallel ({len(step.parallel)} branches)][/]"
+                        )
+
+                        async def _run_branch(b_idx: int, b_dict: Dict[str, Any]) -> str:
+                            b_ag_name = str(b_dict.get("agent") or "default")
+                            b_instr = _render_tpl(str(b_dict.get("instruction") or ""))
+                            b_ag = agents.get(b_ag_name) or agents.get("default") or AgentDef(
+                                name=b_ag_name, description="", system_prompt="You are a helpful local assistant."
+                            )
+                            b_msgs = [
+                                {"role": "system", "content": self.build_system_prompt(b_ag, inline_skills)},
+                                {"role": "user", "content": f"{wf_ctx.accumulated_context}\n\n--- PARALLEL BRANCH {b_idx + 1} ('{b_ag.name}') ---\n{b_instr}"},
+                            ]
+                            return await self.run_single_agent(b_ag, b_msgs, label=f"{b_ag.name}#{b_idx + 1}")
+
+                        branch_outs = await asyncio.gather(
+                            *(_run_branch(bi, bd) for bi, bd in enumerate(step.parallel) if isinstance(bd, dict))
+                        )
+                        step_output = "\n\n".join(
+                            f"### Branch {bi + 1}\n{bo}" for bi, bo in enumerate(branch_outs)
+                        )
+                    elif step_type_l != "agent" and step_type_l in PLUGIN_REGISTRY.workflow_step_types:
+                        st_spec = PLUGIN_REGISTRY.workflow_step_types[step_type_l]
+                        st_api = PLUGIN_REGISTRY.get_api(st_spec.plugin)
+                        self.chat_items.append(
+                            f"\n[bold {self.colors['warn']}][step {cur + 1}/{len(wf.steps)} '{step_id}' -> plugin:{st_spec.plugin} ({step_type_l})][/] "
+                            f"[dim]{rendered_instr}[/]"
+                        )
+                        st_sig = inspect.signature(st_spec.handler)
+                        n_p = len(st_sig.parameters)
+                        if n_p >= 3:
+                            st_res = st_spec.handler(step, wf_ctx, st_api)
+                        elif n_p == 2:
+                            st_res = st_spec.handler(step, wf_ctx)
+                        else:
+                            st_res = st_spec.handler(wf_ctx)
+                        if asyncio.iscoroutine(st_res):
+                            st_res = await st_res
+                        if isinstance(st_res, WorkflowStepResult):
+                            step_output = st_res.output
+                            custom_status = st_res.status
+                            if st_res.next_step:
+                                custom_next = st_res.next_step
+                            if st_res.state_updates:
+                                wf_ctx.state.update(st_res.state_updates)
+                            append_ctx = st_res.append_context
+                        elif isinstance(st_res, dict):
+                            step_output = str(st_res.get("output", ""))
+                            custom_status = str(st_res.get("status", "pass"))
+                            if st_res.get("next_step"):
+                                custom_next = str(st_res["next_step"])
+                            if isinstance(st_res.get("state_updates"), dict):
+                                wf_ctx.state.update(st_res["state_updates"])
+                            append_ctx = bool(st_res.get("append_context", True))
+                        else:
+                            step_output = str(st_res or "")
+                    else:
+                        base_agent = agents.get(step.agent) or agents.get("default") or AgentDef(
+                            name=step.agent,
+                            description="",
+                            system_prompt="You are a helpful local assistant.",
+                        )
+                        step_prov = (step.provider or "").strip().lower()
+                        step_mod = (step.model or "").strip()
+                        if ":" in step_mod and step_mod.split(":", 1)[0].lower() in KNOWN_PROVIDERS:
+                            step_prov, step_mod = step_mod.split(":", 1)[0].lower(), step_mod.split(":", 1)[1].strip()
+                        if step_prov or step_mod or step.base_url or step.api_key:
+                            agent = AgentDef(
+                                name=base_agent.name,
+                                description=base_agent.description,
+                                system_prompt=base_agent.system_prompt,
+                                provider=step_prov or base_agent.provider,
+                                base_url=(step.base_url or "").strip() or base_agent.base_url,
+                                api_key=(step.api_key or "").strip() or base_agent.api_key,
+                                model=step_mod or base_agent.model,
+                                skills=list(base_agent.skills),
+                            )
+                        else:
+                            agent = base_agent
+                        prov, _, _, mod = self.resolve_endpoint(agent)
+                        self.chat_items.append(
+                            f"\n[bold {self.colors['warn']}][step {cur + 1}/{len(wf.steps)} '{step_id}' -> {agent.name} ({prov}:{mod})][/] "
+                            f"[dim]{rendered_instr}[/]"
+                        )
+                        step_prompt = (
+                            f"{wf_ctx.accumulated_context}\n\n"
+                            f"--- YOUR STEP ('{step_id}' as '{agent.name}') ---\n"
+                            f"{rendered_instr}"
+                        )
+                        step_messages = [
+                            {"role": "system", "content": self.build_system_prompt(agent, inline_skills)},
+                            {"role": "user", "content": step_prompt},
+                        ]
+                        step_output = await self.run_single_agent(agent, step_messages, label=agent.name)
+                except Exception as step_exc:
+                    err_res = await PLUGIN_REGISTRY.run_workflow_hooks(
+                        "OnStepError",
+                        wf_ctx,
+                        {"step": step, "step_id": step_id, "error": str(step_exc)},
+                    )
+                    recovered = False
+                    for er in err_res:
+                        if er.get("recovered"):
+                            recovered = True
+                            step_output = str(er.get("output", ""))
+                            if er.get("next_step"):
+                                custom_next = str(er["next_step"])
+                            break
+                    if not recovered:
+                        step_output = f"ERROR: Step '{step_id}' failed: {step_exc}"
+                        custom_status = "fail"
+
+                wf_ctx.prev_output = step_output
+                wf_ctx.step_outputs[step_id] = step_output
+                if append_ctx:
+                    wf_ctx.accumulated_context += f"\n\n--- Output from Step '{step_id}' ({step.agent or step_type_l}) ---\n{step_output}"
+
+                after_res = await PLUGIN_REGISTRY.run_workflow_hooks(
+                    "AfterStep",
+                    wf_ctx,
+                    {"step": step, "step_id": step_id, "output": step_output, "status": custom_status},
+                )
+                for ar in after_res:
+                    if ar.get("output") is not None:
+                        step_output = str(ar["output"])
+                        wf_ctx.prev_output = step_output
+                        wf_ctx.step_outputs[step_id] = step_output
+                    if ar.get("status"):
+                        custom_status = str(ar["status"])
+                    if ar.get("next_step"):
+                        custom_next = str(ar["next_step"])
+                    if isinstance(ar.get("state_updates"), dict):
+                        wf_ctx.state.update(ar["state_updates"])
+                    if ar.get("halt"):
+                        wf_ctx.halt(str(ar.get("reason") or "halted by AfterStep hook"))
+
+                if custom_status == "halt" or wf_ctx.halted:
+                    break
+
+                failed = (custom_status == "fail") if custom_status else bool(re.search(r"\b(FAIL|FAILED|ERROR)\b", step_output))
+                target = custom_next or (step.on_fail if failed else step.on_pass) or step.next
                 if target:
                     if target.lower() == "end":
                         break
@@ -8471,6 +10071,8 @@ class LocalAICLI:
                             cur = nxt
                         continue
                 cur += 1
+
+            await PLUGIN_REGISTRY.run_workflow_hooks("AfterWorkflow", wf_ctx)
         else:
             agent = agents.get(self.config.active_name) or agents.get("default") or AgentDef(
                 name="default",
@@ -8941,6 +10543,15 @@ class LocalAICLI:
                         payload["options"] = {"num_ctx": self.config.num_ctx}
                     apply_thinking_payload(provider, model_name, self.config.thinking_level, payload)
 
+                    ok_req, req_reason = PLUGIN_REGISTRY.run_plugin_hooks(
+                        "BeforeLLMRequest",
+                        {"provider": provider, "model": model_name, "agent": label, "payload": payload},
+                    )
+                    if not ok_req:
+                        await self._stop_thinking_spinner(spinner_id)
+                        self.chat_items.append(f"[{self.colors['err']}]Blocked by BeforeLLMRequest hook: {req_reason}[/]")
+                        return f"Blocked by BeforeLLMRequest hook: {req_reason}"
+
                     try:
                         if self.config.stream:
                             msg = await self._stream_completion(
@@ -8962,6 +10573,11 @@ class LocalAICLI:
                                 msg["_finish_reason"] = data["choices"][0]["finish_reason"]
                     finally:
                         await self._stop_thinking_spinner(spinner_id)
+
+                    PLUGIN_REGISTRY.run_plugin_hooks(
+                        "AfterLLMResponse",
+                        {"provider": provider, "model": model_name, "agent": label, "message": msg},
+                    )
 
                     finish_reason = msg.pop("_finish_reason", None)
                     raw = msg.get("content") or ""
@@ -9053,8 +10669,13 @@ class LocalAICLI:
                                 self.render_prompt_view("", 0)
                             return msg_t
 
+                    self._pending_halt_result = None
                     can_parallel = len(parsed_calls) > 1 and all(
-                        fn_name in ("delegate_subagent", "read_file", "search_files", "list_files") and not p_err
+                        (
+                            fn_name in ("delegate_subagent", "read_file", "search_files", "list_files")
+                            or (fn_name in PLUGIN_REGISTRY.tools and PLUGIN_REGISTRY.tools[fn_name].parallel_safe)
+                        )
+                        and not p_err
                         for _, fn_name, _, p_err in parsed_calls
                     )
                     if can_parallel:
@@ -9065,6 +10686,8 @@ class LocalAICLI:
                         outputs = []
                         for _, fn_name, args, p_err in parsed_calls:
                             outputs.append(await _exec_one_tool(fn_name, args, p_err))
+                            if self._pending_halt_result is not None:
+                                break
 
                     for (tc, _, _, _), tool_output in zip(parsed_calls, outputs):
                         convo.append(
@@ -9074,6 +10697,26 @@ class LocalAICLI:
                                 "content": str(tool_output),
                             }
                         )
+
+                    if self._pending_halt_result is not None:
+                        halt_res = self._pending_halt_result
+                        self._pending_halt_result = None
+                        plug_lbl = halt_res.metadata.get("plugin") or "plugin"
+                        tool_lbl = halt_res.metadata.get("tool") or "tool"
+                        self.chat_items.append(
+                            f"[{self.colors['accent']}]⏹ AI text generation halted by plugin:{plug_lbl}.{tool_lbl}[/]"
+                        )
+                        if halt_res.display is not None:
+                            self.chat_items.append(
+                                Markdown(halt_res.display) if isinstance(halt_res.display, str) else halt_res.display
+                            )
+                        elif halt_res.output:
+                            self.chat_items.append(Markdown(halt_res.output))
+                        if self.active_tab == "prompt":
+                            self.render_prompt_view("", 0)
+                        convo.append({"role": "assistant", "content": halt_res.output})
+                        final_assistant_text = halt_res.output
+                        break
         except Exception as exc:
             err_msg = f"error ({label} @ {base_url}): {exc}"
             self.chat_items.append(f"[{self.colors['err']}]{err_msg}[/]")
@@ -10761,8 +12404,14 @@ class LocalAICLI:
             if self.config.theme not in theme_names:
                 self.config.theme = "default"
 
+            plugin_cnt = len(PLUGIN_REGISTRY.plugins)
+            store_repo_disp = self.config.plugin_store_repo or "(not set)"
             items: List[Dict[str, Any]] = [
                 {"key": "theme", "label": "Visual Theme", "val": self.config.theme, "default": "default", "desc": f"Cycles color & gradient palettes from {THEMES_DIR}."},
+                {"key": "plugin_store", "label": "Plugin Store", "val": f"{plugin_cnt} installed", "default": "Manage & Configure", "desc": "Open the Plugin Store to install plugins from a GitHub repo, manage & update installed plugins, and configure plugin settings."},
+                {"key": "plugin_store_repo", "label": "Plugin Store GitHub Repo", "val": store_repo_disp, "default": "owner/repo", "desc": "GitHub repository (e.g. 'owner/repo' or 'https://github.com/owner/repo') or local path used by the Plugin Store to browse, download, and update plugins."},
+                {"key": "plugin_store_branch", "label": "Plugin Store Branch", "val": self.config.plugin_store_branch or "main", "default": "main", "desc": "Git branch or tag to fetch plugin manifests and files from in the configured GitHub repository."},
+                {"key": "plugin_store_token", "label": "GitHub Store Token", "val": "***" if self.config.plugin_store_token else "(none)", "default": "(none)", "desc": "Optional GitHub Personal Access Token for private plugin repos or higher API rate limits (also reads GITHUB_TOKEN)."},
                 {"key": "provider", "label": "Default Provider", "val": self.config.provider, "default": "ollama", "desc": "Backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
                 {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL (e.g. http://127.0.0.1:8080/v1 for Strata)."},
                 {"key": "model", "label": "Default Model", "val": self.config.model, "default": "qwen3:8b", "desc": "Model identifier sent on requests unless overridden by the active agent."},
@@ -10831,10 +12480,10 @@ class LocalAICLI:
                         return
                     if act and act.startswith("ROW:"):
                         clicked_i = int(act.split(":")[1])
-                        if "idx" in locals():
+                        if 0 <= clicked_i < len(items):
                             idx = clicked_i
-                        elif "view_idx" in locals():
-                            view_idx = clicked_i
+                            if items[clicked_i]["key"] == "plugin_store":
+                                self.run_plugin_store()
                 continue
             if key == "LEFT":
                 self.switch_tab(-1)
@@ -10852,6 +12501,21 @@ class LocalAICLI:
                 k = cur["key"]
                 if k == "theme":
                     self.config.theme = theme_names[(theme_names.index(self.config.theme) + 1) % len(theme_names)]
+                elif k == "plugin_store":
+                    self.run_plugin_store()
+                    continue
+                elif k == "plugin_store_repo":
+                    val = self._prompt_line_field("Plugin Store GitHub Repo (owner/repo or URL)", self.config.plugin_store_repo)
+                    self.config.plugin_store_repo = val.strip()
+                    PLUGIN_STORE._catalog_fetched_at = 0.0
+                    status_msg = f"Plugin Store repo: {self.config.plugin_store_repo or '(cleared)'}"
+                elif k == "plugin_store_branch":
+                    val = self._prompt_line_field("Plugin Store Branch", self.config.plugin_store_branch or "main")
+                    if val:
+                        self.config.plugin_store_branch = val.strip()
+                        PLUGIN_STORE._catalog_fetched_at = 0.0
+                elif k == "plugin_store_token":
+                    self.config.plugin_store_token = self._prompt_line_field("GitHub Store Token (optional)", self.config.plugin_store_token, mask=True)
                 elif k == "provider":
                     provs = list(KNOWN_PROVIDERS)
                     prev_prov = self.config.provider
@@ -10957,6 +12621,882 @@ class LocalAICLI:
                     status_msg = "Cleared always-allow rules"
                 self.config.save()
 
+    # --------------------------------------------------------------------------
+    # 10b. PLUGIN STORE (Manage Plugins, Configure Plugins, GitHub Updates)
+    # --------------------------------------------------------------------------
+    def _prompt_plugin_store_repo(self) -> str:
+        val = self._prompt_line_field(
+            "GitHub Plugin Store Repo (owner/repo, URL, or local path)",
+            self.config.plugin_store_repo,
+        )
+        self.config.plugin_store_repo = val.strip()
+        if self.config.plugin_store_repo:
+            br = self._prompt_line_field("Branch", self.config.plugin_store_branch or "main")
+            if br:
+                self.config.plugin_store_branch = br.strip()
+        self.config.save()
+        PLUGIN_STORE._catalog_fetched_at = 0.0
+        return f"Store repo set to {self.config.plugin_store_repo or '(none)'}"
+
+    def run_plugin_store(self, initial_section: Optional[str] = None) -> None:
+        """Plugin Store entry view: Left hand has 'Manage Plugins' & 'Configure Plugins', Right hand has Tooltips."""
+        if initial_section == "manage":
+            self._run_manage_plugins()
+            return
+        if initial_section == "configure":
+            self._run_configure_plugins()
+            return
+
+        idx = 0
+        status_msg = ""
+        updates_map: Dict[str, Dict[str, Any]] = {}
+        catalog: List[Dict[str, Any]] = []
+        store_status = "not configured (press 'g' to set GitHub repo)"
+
+        if self.config.plugin_store_repo:
+            ok_c, catalog, store_status = PLUGIN_STORE.fetch_catalog(
+                self.config.plugin_store_repo,
+                branch=self.config.plugin_store_branch,
+                token=self.config.plugin_store_token,
+                force=False,
+            )
+            if ok_c:
+                updates_map = PLUGIN_STORE.check_updates(catalog)
+
+        while True:
+            PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+            inst_count = len(PLUGIN_REGISTRY.plugins)
+            cfg_count = sum(1 for slug in PLUGIN_REGISTRY.plugins if PLUGIN_REGISTRY.settings.get(slug))
+            upd_count = len(updates_map)
+            avail_count = sum(1 for e in catalog if e.get("slug") not in PLUGIN_REGISTRY.plugins)
+
+            manage_badge = f"{inst_count} inst · {upd_count} upd" if upd_count else f"{inst_count} installed"
+            cfg_badge = f"{cfg_count} configurable"
+
+            left_rows = [
+                ("Manage Plugins", idx == 0, manage_badge),
+                ("Configure Plugins", idx == 1, cfg_badge),
+            ]
+
+            c = self.colors
+            repo_disp = self.config.plugin_store_repo or "(not configured)"
+            br_disp = self.config.plugin_store_branch or "main"
+
+            if idx == 0:
+                right_blocks: List[Any] = [
+                    f"[bold {c['grad_start']}]Tooltip: Manage Plugins[/]",
+                    Rule(style="dim"),
+                    "Install, enable, disable, update, and remove Thule plugins in a dedicated dual-pane manager:",
+                    "",
+                    f"  [bold {c['accent']}]• Left Pane (Installed Plugins):[/]",
+                    "    View all installed plugins, toggle ON/OFF with [bold]Enter/Space[/], update outdated plugins with [bold]u[/] (or [bold]U[/] for all), jump to config with [bold]c[/], or uninstall with [bold]d[/].",
+                    "",
+                    f"  [bold {c['accent']}]• Right Pane (Available Store Plugins):[/]",
+                    "    Browse plugins from your configured GitHub repo that have not been installed yet. Highlight any plugin to view its [bold]Description[/] and [bold]Author[/] in the bottom panel, and press [bold]Enter[/] or [bold]i[/] to download and hot-load it immediately.",
+                    "",
+                    f"  [bold {c['accent']}]• Safe Update System:[/]",
+                    "    Updates verify optional SHA-256 checksums and automatically roll back to the previous version if a newly downloaded plugin fails to load.",
+                    "",
+                    Rule(style="dim"),
+                    f"[bold]GitHub Store Repo:[/]  [{c['grad_end']}]{repo_disp}[/] [dim]@ {br_disp}[/]",
+                    f"[bold]Catalog Status:[/]     [dim]{store_status}[/]",
+                    f"[bold]Summary:[/]            {inst_count} installed · {avail_count} available · [{c['warn'] if upd_count else 'dim'}]{upd_count} update(s)[/]",
+                ]
+            else:
+                right_blocks = [
+                    f"[bold {c['grad_start']}]Tooltip: Configure Plugins[/]",
+                    Rule(style="dim"),
+                    "Customize per-plugin settings without editing code or JSON files manually:",
+                    "",
+                    f"  [bold {c['accent']}]• Live Per-Plugin Settings:[/]",
+                    "    Select any installed plugin to edit its declared toggles, engine pickers, model overrides, API keys (masked), and numeric thresholds.",
+                    "",
+                    f"  [bold {c['accent']}]• Persisted Automatically:[/]",
+                    f"    All changes are atomically saved to [dim]{PLUGIN_CONFIG_FILE}[/] and take effect immediately on the next tool, command, or workflow run.",
+                    "",
+                    f"  [bold {c['accent']}]• Safe Defaults & Reset:[/]",
+                    "    Press [bold]x[/] to reset a single setting or [bold]R[/] to restore all defaults for a plugin.",
+                    "",
+                    Rule(style="dim"),
+                    f"[bold]Configurable Plugins:[/] [{c['ok'] if cfg_count else 'dim'}]{cfg_count} of {inst_count} installed[/]",
+                    f"[bold]Config Storage:[/]       [dim]{PLUGIN_CONFIG_FILE}[/]",
+                ]
+
+            self._ui_render_split_frame(
+                "PLUGIN STORE",
+                "TOOLTIPS",
+                left_rows,
+                right_blocks,
+                [
+                    ("↑/↓", "nav"),
+                    ("Enter", "open"),
+                    ("g", "set GitHub repo"),
+                    ("u", "check updates"),
+                    ("Esc", "back to settings"),
+                ],
+                status_banner=status_msg,
+            )
+            status_msg = ""
+
+            key = read_key()
+            if key == "RESIZE":
+                continue
+            if key.startswith("MOUSE_CLICK:"):
+                parts_m = key.split(":")
+                if len(parts_m) == 4 and parts_m[1] == "0":
+                    act = self._handle_global_mouse_click(int(parts_m[2]), int(parts_m[3]))
+                    if act and act.startswith("TAB:"):
+                        return
+                    if act and act.startswith("ROW:"):
+                        clicked_i = int(act.split(":")[1])
+                        if 0 <= clicked_i <= 1:
+                            if clicked_i == idx:
+                                if idx == 0:
+                                    self._run_manage_plugins()
+                                else:
+                                    self._run_configure_plugins()
+                            else:
+                                idx = clicked_i
+                continue
+            if key in ("ESC", "q", "Q", "BACKSPACE"):
+                return
+            elif key in ("UP", "DOWN"):
+                idx = (idx + (1 if key == "DOWN" else -1)) % 2
+            elif key in ("g", "G"):
+                status_msg = self._prompt_plugin_store_repo()
+                if self.config.plugin_store_repo:
+                    ok_c, catalog, store_status = PLUGIN_STORE.fetch_catalog(
+                        self.config.plugin_store_repo,
+                        branch=self.config.plugin_store_branch,
+                        token=self.config.plugin_store_token,
+                        force=True,
+                    )
+                    updates_map = PLUGIN_STORE.check_updates(catalog) if ok_c else {}
+                else:
+                    catalog, updates_map = [], {}
+                    store_status = "not configured"
+            elif key in ("u", "U"):
+                if not self.config.plugin_store_repo:
+                    status_msg = "Set a GitHub store repo first (press 'g')."
+                else:
+                    ok_c, catalog, store_status = PLUGIN_STORE.fetch_catalog(
+                        self.config.plugin_store_repo,
+                        branch=self.config.plugin_store_branch,
+                        token=self.config.plugin_store_token,
+                        force=True,
+                    )
+                    if ok_c:
+                        updates_map = PLUGIN_STORE.check_updates(catalog)
+                        status_msg = (
+                            f"Found {len(updates_map)} plugin update(s)!"
+                            if updates_map
+                            else "All installed plugins are up to date."
+                        )
+                    else:
+                        status_msg = store_status
+            elif key in ("ENTER", " "):
+                if idx == 0:
+                    self._run_manage_plugins()
+                    # Refresh updates badge after returning from Manage Plugins
+                    if self.config.plugin_store_repo:
+                        ok_c, catalog, store_status = PLUGIN_STORE.fetch_catalog(
+                            self.config.plugin_store_repo,
+                            branch=self.config.plugin_store_branch,
+                            token=self.config.plugin_store_token,
+                            force=False,
+                        )
+                        updates_map = PLUGIN_STORE.check_updates(catalog) if ok_c else {}
+                else:
+                    self._run_configure_plugins()
+
+    def _render_manage_plugins_frame(
+        self,
+        installed_list: List[Tuple[str, Dict[str, Any]]],
+        available_list: List[Dict[str, Any]],
+        updates_map: Dict[str, Dict[str, Any]],
+        focus: str,
+        left_idx: int,
+        right_idx: int,
+        repo_label: str,
+        store_status: str,
+        status_banner: str = "",
+        confirm_uninstall: str = "",
+    ) -> Tuple[List[Tuple[int, int, int, int, int]], List[Tuple[int, int, int, int, int]]]:
+        """Dedicated dual-pane renderer for Manage Plugins:
+        - Left pane: Currently installed plugins
+        - Right pane: Uninstalled plugins from store + slight bottom section with Description and Author.
+        Returns (left_hits, right_hits) for mouse support.
+        """
+        left_hits: List[Tuple[int, int, int, int, int]] = []
+        right_hits: List[Tuple[int, int, int, int, int]] = []
+
+        self._begin_sync_frame()
+        try:
+            sys.stdout.write("\033[H\033[?25l")
+            self.render_header()
+            c = self.colors
+            w = max(48, self.console.width)
+            h = max(16, self.console.height)
+            hdr_rows = self._header_row_count()
+            body_h = max(10, h - (hdr_rows + 4))
+            box_type = self._box_style() or ROUNDED
+
+            left_w = max(28, int(w * 0.46))
+            right_w = max(28, w - left_w - 1)
+            left_inner_w = max(16, left_w - 4)
+            right_inner_w = max(16, right_w - 4)
+
+            # ---- LEFT PANE: INSTALLED PLUGINS ----
+            left_footer_rows = 3
+            left_max_items = max(2, body_h - 2 - left_footer_rows)
+            l_total = len(installed_list)
+            l_scroll = max(0, min(max(0, left_idx - left_max_items // 2), max(0, l_total - left_max_items)))
+            left_lines: List[Any] = []
+            row_y = hdr_rows + 2
+            for i in range(l_scroll, min(l_total, l_scroll + left_max_items)):
+                slug, pmeta = installed_list[i]
+                left_hits.append((row_y, row_y, 1, left_w, i))
+                row_y += 1
+                is_sel = i == left_idx
+                is_en = bool(pmeta.get("enabled", True))
+                ver = str(pmeta.get("version") or "0.1.0")
+                if slug in PLUGIN_REGISTRY.errors:
+                    badge = "ERR"
+                    b_style = f"bold {c['err']}"
+                elif slug in updates_map:
+                    badge = "UPDATE"
+                    b_style = f"bold {c['warn']}"
+                elif is_en:
+                    badge = "ON"
+                    b_style = f"bold {c['ok']}"
+                else:
+                    badge = "OFF"
+                    b_style = "dim"
+                icon = "⚡" if is_en else "·"
+                label = f"{icon} {pmeta.get('name', slug)} v{ver}"
+                badge_str = f"  [{badge}]"
+                avail_w = max(6, left_inner_w - 2 - len(badge_str))
+                shown = (label[: avail_w - 1] + "…") if len(label) > avail_w else label
+                line = Text(no_wrap=True)
+                marker = "▶ " if (is_sel and focus == "left") else ("• " if is_sel else "  ")
+                line.append(marker, style=f"bold {c['accent']}" if (is_sel and focus == "left") else "dim")
+                line.append(shown, style=f"bold {c['grad_start']}" if is_sel else "")
+                line.append(badge_str, style=b_style)
+                left_lines.append(line)
+
+            if not left_lines:
+                left_lines.append(Text("  No plugins installed yet.", style="dim"))
+                left_lines.append(Text("  Press → or Tab to install from Store.", style="dim"))
+
+            # Pad left list so bottom summary sits cleanly at the bottom of the left pane
+            while len(left_lines) < left_max_items:
+                left_lines.append(Text(""))
+
+            left_lines.append(Rule(style="dim"))
+            if installed_list:
+                sel_slug, sel_meta = installed_list[left_idx]
+                t_cnt = sum(1 for t in PLUGIN_REGISTRY.tools.values() if t.plugin == sel_slug)
+                c_cnt = sum(1 for cm in PLUGIN_REGISTRY.commands.values() if cm.plugin == sel_slug)
+                tab_cnt = sum(1 for tb in PLUGIN_REGISTRY.tabs.values() if tb.plugin == sel_slug)
+                wf_cnt = sum(1 for wf in PLUGIN_REGISTRY.workflows.values() if wf.source_plugin == sel_slug)
+                upd_info = updates_map.get(sel_slug)
+                if confirm_uninstall == sel_slug:
+                    left_lines.append(Text(f"Uninstall '{sel_slug}'? Press [y] confirm / [n] cancel", style=f"bold {c['err']}", no_wrap=True))
+                elif sel_slug in PLUGIN_REGISTRY.errors:
+                    err_s = PLUGIN_REGISTRY.errors[sel_slug][: max(10, left_inner_w - 8)]
+                    left_lines.append(Text(f"Error: {err_s}", style=c["err"], no_wrap=True))
+                elif upd_info:
+                    left_lines.append(Text(f"Update available: {upd_info['reason']}  (press 'u')", style=f"bold {c['warn']}", no_wrap=True))
+                else:
+                    left_lines.append(
+                        Text(
+                            f"Author: {sel_meta.get('author', 'Unknown')} · {t_cnt} tools · {c_cnt} cmds · {tab_cnt} tabs · {wf_cnt} wf",
+                            style="dim",
+                            no_wrap=True,
+                        )
+                    )
+                desc_line = str(sel_meta.get("description") or "No description.")
+                left_lines.append(Text(desc_line[: max(10, left_inner_w)], style="dim", no_wrap=True))
+            else:
+                left_lines.append(Text(f"Dir: {PLUGINS_DIR}", style="dim", no_wrap=True))
+                left_lines.append(Text("", style="dim"))
+
+            # ---- RIGHT PANE: AVAILABLE (NOT INSTALLED) PLUGINS + BOTTOM AUTHOR/DESC SECTION ----
+            # Slight section at the bottom of the right hand side: Rule + Author/Version + 2 lines Description = 4 lines
+            right_footer_rows = 4
+            right_max_items = max(2, body_h - 2 - right_footer_rows)
+            r_total = len(available_list)
+            r_scroll = max(0, min(max(0, right_idx - right_max_items // 2), max(0, r_total - right_max_items)))
+            right_lines: List[Any] = []
+            r_row_y = hdr_rows + 2
+            right_x_start = left_w + 2
+            for i in range(r_scroll, min(r_total, r_scroll + right_max_items)):
+                entry = available_list[i]
+                right_hits.append((r_row_y, r_row_y, right_x_start, w, i))
+                r_row_y += 1
+                is_sel = i == right_idx
+                ver = str(entry.get("version") or "0.1.0")
+                tags = entry.get("tags") or []
+                tag_badge = f"  [{', '.join(str(t) for t in tags[:2])}]" if tags else "  [INSTALL]"
+                label = f"+ {entry.get('name', entry.get('slug', ''))} v{ver}"
+                avail_w = max(6, right_inner_w - 2 - len(tag_badge))
+                shown = (label[: avail_w - 1] + "…") if len(label) > avail_w else label
+                line = Text(no_wrap=True)
+                marker = "▶ " if (is_sel and focus == "right") else ("• " if is_sel else "  ")
+                line.append(marker, style=f"bold {c['accent']}" if (is_sel and focus == "right") else "dim")
+                line.append(shown, style=f"bold {c['grad_end']}" if is_sel else "")
+                line.append(tag_badge, style=f"bold {c['ok']}" if (is_sel and focus == "right") else "dim")
+                right_lines.append(line)
+
+            if not right_lines:
+                if not self.config.plugin_store_repo:
+                    right_lines.append(Text("  No GitHub store repository configured.", style="dim"))
+                    right_lines.append(Text("  Press [g] to set a GitHub repo (e.g. owner/repo).", style=c["warn"]))
+                elif PLUGIN_STORE._last_error:
+                    right_lines.append(Text(f"  {PLUGIN_STORE._last_error[: right_inner_w - 2]}", style=c["err"]))
+                    right_lines.append(Text("  Press [r] to retry or [g] to change repository.", style="dim"))
+                else:
+                    right_lines.append(Text("  All plugins from this repo are already installed!", style=c["ok"]))
+                    right_lines.append(Text("  Press [r] to refresh or [g] to switch repo.", style="dim"))
+
+            while len(right_lines) < right_max_items:
+                right_lines.append(Text(""))
+
+            # Slight section at the bottom of the right hand side: Author + Description
+            right_lines.append(Rule(style="dim"))
+            if available_list:
+                sel_av = available_list[right_idx]
+                av_author = str(sel_av.get("author") or "Community")
+                av_ver = str(sel_av.get("version") or "0.1.0")
+                av_desc = str(sel_av.get("description") or "No description provided.").replace("\n", " ").strip()
+                hdr_line = Text(no_wrap=True)
+                hdr_line.append("Author: ", style=f"bold {c['accent']}")
+                hdr_line.append(av_author, style="bold")
+                hdr_line.append(f"   v{av_ver}", style="dim")
+                if sel_av.get("dependencies"):
+                    deps_s = ", ".join(str(d) for d in sel_av["dependencies"][:3])
+                    hdr_line.append(f"   deps: {deps_s}", style="dim")
+                right_lines.append(hdr_line)
+                wrapped_desc = textwrap.wrap(av_desc, width=max(16, right_inner_w - 13)) or ["No description provided."]
+                d1 = Text(no_wrap=True)
+                d1.append("Description: ", style=f"bold {c['accent']}")
+                d1.append(wrapped_desc[0])
+                right_lines.append(d1)
+                if len(wrapped_desc) > 1:
+                    d2_txt = wrapped_desc[1]
+                    if len(wrapped_desc) > 2:
+                        d2_txt = d2_txt[: max(4, right_inner_w - 16)] + "…"
+                    right_lines.append(Text("             " + d2_txt, style="dim", no_wrap=True))
+                else:
+                    right_lines.append(Text("", no_wrap=True))
+            else:
+                right_lines.append(Text(f"Store: {repo_label}", style="dim", no_wrap=True))
+                right_lines.append(Text(f"Status: {store_status}"[: max(10, right_inner_w)], style="dim", no_wrap=True))
+                right_lines.append(Text("", no_wrap=True))
+
+            left_title = f"[bold]INSTALLED PLUGINS[/bold] ({l_total})" + (" [dim]●[/]" if focus == "left" else "")
+            right_title = f"[bold]AVAILABLE PLUGINS[/bold] ({r_total}) [dim]· {repo_label}[/]" + (" [dim]●[/]" if focus == "right" else "")
+
+            grid = Table.grid(padding=(0, 0))
+            grid.add_column(width=left_w)
+            grid.add_column(width=1)
+            grid.add_column(width=right_w)
+            grid.add_row(
+                Panel(
+                    Group(*left_lines),
+                    title=left_title,
+                    border_style=c["accent"] if focus == "left" else "dim",
+                    box=box_type,
+                    width=left_w,
+                    height=body_h,
+                ),
+                "",
+                Panel(
+                    Group(*right_lines),
+                    title=right_title,
+                    border_style=c["accent"] if focus == "right" else "dim",
+                    box=box_type,
+                    width=right_w,
+                    height=body_h,
+                ),
+            )
+            self.console.print(grid)
+
+            # Footer keycaps
+            sys.stdout.write(f"\033[{h - 2};1H\033[K")
+            sys.stdout.flush()
+            self.console.print(Rule(style="dim"), end="")
+            sys.stdout.write(f"\033[{h - 1};1H\033[K")
+            sys.stdout.flush()
+            if status_banner:
+                ft = Text(status_banner, style=f"bold {c['ok']}")
+            else:
+                if focus == "left":
+                    kc = [
+                        ("←/→/Tab", "switch pane"),
+                        ("↑/↓", "nav"),
+                        ("Enter", "toggle"),
+                        ("u/U", "update/all"),
+                        ("c", "config"),
+                        ("d", "uninstall"),
+                        ("g", "repo"),
+                        ("r", "refresh"),
+                        ("Esc", "back"),
+                    ]
+                else:
+                    kc = [
+                        ("←/→/Tab", "switch pane"),
+                        ("↑/↓", "nav"),
+                        ("Enter/i", "install"),
+                        ("g", "set repo"),
+                        ("r", "refresh"),
+                        ("Esc", "back"),
+                    ]
+                ft = Text("  ".join(f"[{k}] {desc}" for k, desc in kc), style="dim")
+            ft.truncate(w - 2, overflow="ellipsis")
+            self.console.print(Align.center(ft), end="", no_wrap=True)
+            sys.stdout.write("\033[J")
+        finally:
+            self._end_sync_frame(restore_cursor=False)
+
+        return left_hits, right_hits
+
+    def _run_manage_plugins(self) -> None:
+        focus = "left"
+        left_idx = 0
+        right_idx = 0
+        status_msg = ""
+        confirm_uninstall = ""
+        catalog: List[Dict[str, Any]] = []
+        updates_map: Dict[str, Dict[str, Any]] = {}
+        store_status = "not configured"
+
+        def _refresh_remote(force: bool = False) -> None:
+            nonlocal catalog, updates_map, store_status
+            if not self.config.plugin_store_repo:
+                catalog = []
+                updates_map = {}
+                store_status = "not configured (press 'g')"
+                return
+            ok_c, cat, msg_c = PLUGIN_STORE.fetch_catalog(
+                self.config.plugin_store_repo,
+                branch=self.config.plugin_store_branch,
+                token=self.config.plugin_store_token,
+                force=force,
+            )
+            store_status = msg_c
+            if ok_c:
+                catalog = cat
+                updates_map = PLUGIN_STORE.check_updates(catalog)
+            else:
+                catalog = []
+                updates_map = {}
+
+        _refresh_remote(force=False)
+
+        while True:
+            PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+            installed_list = sorted(PLUGIN_REGISTRY.plugins.items(), key=lambda kv: kv[0])
+            installed_slugs = {s for s, _ in installed_list}
+            available_list = [e for e in catalog if e.get("slug") not in installed_slugs]
+            if catalog:
+                updates_map = PLUGIN_STORE.check_updates(catalog)
+
+            if installed_list:
+                left_idx = left_idx % len(installed_list)
+            else:
+                left_idx = 0
+            if available_list:
+                right_idx = right_idx % len(available_list)
+            else:
+                right_idx = 0
+
+            parsed_r = PLUGIN_STORE.parse_repo_spec(self.config.plugin_store_repo, self.config.plugin_store_branch)
+            repo_label = parsed_r.get("label") or "(no repo)"
+
+            l_hits, r_hits = self._render_manage_plugins_frame(
+                installed_list=installed_list,
+                available_list=available_list,
+                updates_map=updates_map,
+                focus=focus,
+                left_idx=left_idx,
+                right_idx=right_idx,
+                repo_label=repo_label,
+                store_status=store_status,
+                status_banner=status_msg,
+                confirm_uninstall=confirm_uninstall,
+            )
+            status_msg = ""
+
+            key = read_key()
+            if key == "RESIZE":
+                continue
+
+            if confirm_uninstall:
+                target_slug = confirm_uninstall
+                confirm_uninstall = ""
+                if key in ("y", "Y"):
+                    ok_d, msg_d = PLUGIN_STORE.uninstall_plugin(target_slug, disabled_plugins=self.config.disabled_plugins)
+                    if target_slug in self.config.disabled_plugins:
+                        self.config.disabled_plugins.remove(target_slug)
+                        self.config.save()
+                    status_msg = msg_d
+                else:
+                    status_msg = "Uninstall cancelled."
+                continue
+
+            if key.startswith("MOUSE_CLICK:"):
+                parts_m = key.split(":")
+                if len(parts_m) == 4 and parts_m[1] == "0":
+                    col, row = int(parts_m[2]), int(parts_m[3])
+                    for x1, x2, tab_name in getattr(self, "_last_nav_hits", []):
+                        if row in (1, 2) and x1 <= col <= x2:
+                            self.active_tab = tab_name
+                            return
+                    hit = False
+                    for y1, y2, x1, x2, idx_i in l_hits:
+                        if y1 <= row <= y2 and x1 <= col <= x2:
+                            focus = "left"
+                            left_idx = idx_i
+                            hit = True
+                            break
+                    if not hit:
+                        for y1, y2, x1, x2, idx_i in r_hits:
+                            if y1 <= row <= y2 and x1 <= col <= x2:
+                                focus = "right"
+                                right_idx = idx_i
+                                break
+                continue
+
+            if key in ("ESC", "q", "Q"):
+                return
+            elif key in ("TAB", "SHIFT_TAB"):
+                focus = "right" if focus == "left" else "left"
+            elif key == "LEFT":
+                focus = "left"
+            elif key == "RIGHT":
+                focus = "right"
+            elif key == "UP":
+                if focus == "left" and installed_list:
+                    left_idx = (left_idx - 1) % len(installed_list)
+                elif focus == "right" and available_list:
+                    right_idx = (right_idx - 1) % len(available_list)
+            elif key == "DOWN":
+                if focus == "left" and installed_list:
+                    left_idx = (left_idx + 1) % len(installed_list)
+                elif focus == "right" and available_list:
+                    right_idx = (right_idx + 1) % len(available_list)
+            elif key in ("g", "G"):
+                status_msg = self._prompt_plugin_store_repo()
+                _refresh_remote(force=True)
+            elif key in ("r", "R"):
+                PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+                _refresh_remote(force=True)
+                status_msg = f"Refreshed: {len(PLUGIN_REGISTRY.plugins)} installed, {len(available_list)} available"
+            elif key in ("ENTER", " ") and focus == "left" and installed_list:
+                slug, _ = installed_list[left_idx]
+                if slug in self.config.disabled_plugins:
+                    self.config.disabled_plugins.remove(slug)
+                    status_msg = f"Enabled plugin:{slug}"
+                else:
+                    self.config.disabled_plugins.append(slug)
+                    status_msg = f"Disabled plugin:{slug}"
+                self.config.save()
+                PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+            elif key in ("ENTER", " ", "i", "I") and focus == "right" and available_list:
+                entry = available_list[right_idx]
+                ok_i, msg_i = PLUGIN_STORE.install_plugin(
+                    entry,
+                    self.config.plugin_store_repo,
+                    branch=self.config.plugin_store_branch,
+                    token=self.config.plugin_store_token,
+                )
+                PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+                if ok_i and entry["slug"] in PLUGIN_REGISTRY.errors:
+                    status_msg = f"Installed {entry['slug']}, load warning: {PLUGIN_REGISTRY.errors[entry['slug']]}"
+                else:
+                    status_msg = msg_i
+            elif key == "u" and focus == "left" and installed_list:
+                slug, _ = installed_list[left_idx]
+                entry = (updates_map.get(slug) or {}).get("entry") or next((e for e in catalog if e.get("slug") == slug), None)
+                if not entry:
+                    status_msg = f"Plugin '{slug}' not found in configured store repo."
+                else:
+                    ok_u, msg_u = PLUGIN_STORE.update_plugin(
+                        slug,
+                        entry,
+                        self.config.plugin_store_repo,
+                        branch=self.config.plugin_store_branch,
+                        token=self.config.plugin_store_token,
+                        disabled_plugins=self.config.disabled_plugins,
+                    )
+                    status_msg = msg_u
+            elif key == "U":
+                if not updates_map:
+                    status_msg = "All installed plugins are already up to date."
+                else:
+                    ok_cnt, fail_cnt = 0, 0
+                    for uslug, uinfo in list(updates_map.items()):
+                        ok_u, _ = PLUGIN_STORE.update_plugin(
+                            uslug,
+                            uinfo["entry"],
+                            self.config.plugin_store_repo,
+                            branch=self.config.plugin_store_branch,
+                            token=self.config.plugin_store_token,
+                            disabled_plugins=self.config.disabled_plugins,
+                        )
+                        if ok_u:
+                            ok_cnt += 1
+                        else:
+                            fail_cnt += 1
+                    status_msg = f"Updated {ok_cnt} plugin(s)" + (f", {fail_cnt} failed" if fail_cnt else "")
+            elif key in ("c", "C") and focus == "left" and installed_list:
+                slug, _ = installed_list[left_idx]
+                if PLUGIN_REGISTRY.settings.get(slug):
+                    self._run_configure_plugins(initial_slug=slug)
+                else:
+                    status_msg = f"Plugin '{slug}' has no configurable settings."
+            elif key in ("d", "D", "DELETE") and focus == "left" and installed_list:
+                slug, _ = installed_list[left_idx]
+                confirm_uninstall = slug
+
+    def _run_configure_plugins(self, initial_slug: Optional[str] = None) -> None:
+        """Configure Plugins view: pick a plugin (or open directly) and edit its declared settings."""
+        active_slug: Optional[str] = initial_slug
+        plug_idx = 0
+        opt_idx = 0
+        status_msg = ""
+
+        while True:
+            PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
+            installed_list = sorted(PLUGIN_REGISTRY.plugins.items(), key=lambda kv: kv[0])
+            c = self.colors
+
+            if active_slug is None:
+                if not installed_list:
+                    left_rows = [("(no plugins installed)", True, "EMPTY")]
+                    right_blocks: List[Any] = [
+                        f"[bold {c['grad_start']}]Tooltip: Configure Plugins[/]",
+                        Rule(style="dim"),
+                        "[dim]Install a plugin first from 'Manage Plugins' to configure its settings here.[/]",
+                    ]
+                else:
+                    plug_idx = plug_idx % len(installed_list)
+                    left_rows = []
+                    for i, (slug, pmeta) in enumerate(installed_list):
+                        n_cfg = len(PLUGIN_REGISTRY.settings.get(slug, []))
+                        badge = f"{n_cfg} opts" if n_cfg else "no config"
+                        left_rows.append((f"{pmeta.get('name', slug)}", i == plug_idx, badge))
+
+                    sel_slug, sel_meta = installed_list[plug_idx]
+                    specs = PLUGIN_REGISTRY.settings.get(sel_slug, [])
+                    cur_vals = PLUGIN_REGISTRY.get_all_plugin_settings(sel_slug)
+                    right_blocks = [
+                        f"[bold {c['grad_start']}]{sel_meta.get('name', sel_slug)}[/]  [dim]v{sel_meta.get('version', '0.1.0')} · by {sel_meta.get('author', 'Unknown')}[/]",
+                        Rule(style="dim"),
+                        str(sel_meta.get("description") or "No description provided."),
+                        "",
+                        f"[bold {c['accent']}]Configurable Settings ({len(specs)})[/]",
+                    ]
+                    if specs:
+                        for sp in specs[:12]:
+                            v = cur_vals.get(sp.key, sp.default)
+                            if sp.setting_type == "secret":
+                                disp = "***" if v else "(none)"
+                            elif sp.setting_type == "bool":
+                                disp = "ON" if v else "OFF"
+                            else:
+                                disp = str(v) if str(v) != "" else "(blank)"
+                            right_blocks.append(f"  • [bold]{sp.label}:[/] [{c['grad_end']}]{disp}[/]")
+                        if len(specs) > 12:
+                            right_blocks.append(f"  [dim]... and {len(specs) - 12} more settings[/]")
+                        right_blocks.append("")
+                        right_blocks.append("[dim]Press [Enter] to edit settings for this plugin.[/]")
+                    else:
+                        right_blocks.append("[dim]This plugin has not registered any configurable settings.[/]")
+
+                self._ui_render_split_frame(
+                    "CONFIGURE PLUGINS",
+                    "TOOLTIPS & SETTINGS PREVIEW",
+                    left_rows,
+                    right_blocks,
+                    [("↑/↓", "nav"), ("Enter", "edit plugin settings"), ("Esc", "back to store")],
+                    status_banner=status_msg,
+                )
+                status_msg = ""
+
+                key = read_key()
+                if key == "RESIZE":
+                    continue
+                if key.startswith("MOUSE_CLICK:"):
+                    parts_m = key.split(":")
+                    if len(parts_m) == 4 and parts_m[1] == "0":
+                        act = self._handle_global_mouse_click(int(parts_m[2]), int(parts_m[3]))
+                        if act and act.startswith("TAB:"):
+                            return
+                        if act and act.startswith("ROW:") and installed_list:
+                            clicked_i = int(act.split(":")[1])
+                            if 0 <= clicked_i < len(installed_list):
+                                plug_idx = clicked_i
+                    continue
+                if key in ("ESC", "q", "Q", "BACKSPACE"):
+                    return
+                elif key == "UP" and installed_list:
+                    plug_idx = (plug_idx - 1) % len(installed_list)
+                elif key == "DOWN" and installed_list:
+                    plug_idx = (plug_idx + 1) % len(installed_list)
+                elif key in ("ENTER", " ") and installed_list:
+                    sel_slug, _ = installed_list[plug_idx]
+                    if PLUGIN_REGISTRY.settings.get(sel_slug):
+                        active_slug = sel_slug
+                        opt_idx = 0
+                    else:
+                        status_msg = f"'{sel_slug}' has no configurable settings."
+            else:
+                specs = PLUGIN_REGISTRY.settings.get(active_slug, [])
+                pmeta = PLUGIN_REGISTRY.plugins.get(active_slug, {"name": active_slug})
+                if not specs:
+                    if initial_slug:
+                        return
+                    active_slug = None
+                    continue
+
+                opt_idx = opt_idx % len(specs)
+                cur_spec = specs[opt_idx]
+                left_rows = []
+                for i, sp in enumerate(specs):
+                    val = PLUGIN_REGISTRY.get_plugin_setting(active_slug, sp.key, sp.default)
+                    if sp.setting_type == "secret":
+                        val_disp = "***" if val else "(none)"
+                    elif sp.setting_type == "bool":
+                        val_disp = "ON" if val else "OFF"
+                    else:
+                        val_disp = str(val) if str(val) != "" else "(blank)"
+                    left_rows.append((sp.label, i == opt_idx, val_disp))
+
+                cur_val = PLUGIN_REGISTRY.get_plugin_setting(active_slug, cur_spec.key, cur_spec.default)
+                if cur_spec.setting_type == "secret":
+                    cur_val_disp = "***" if cur_val else "(none)"
+                    def_val_disp = "(none)"
+                elif cur_spec.setting_type == "bool":
+                    cur_val_disp = "ON" if cur_val else "OFF"
+                    def_val_disp = "ON" if cur_spec.default else "OFF"
+                else:
+                    cur_val_disp = str(cur_val) if str(cur_val) != "" else "(blank)"
+                    def_val_disp = str(cur_spec.default) if str(cur_spec.default) != "" else "(blank)"
+
+                right_blocks = [
+                    f"[bold {c['grad_start']}]{cur_spec.label}[/]  [dim]({active_slug}.{cur_spec.key})[/]",
+                    Rule(style="dim"),
+                    f"[bold]Current Value:[/]  [{c['grad_end']}]{cur_val_disp}[/]",
+                    f"[bold]Default Value:[/]  [dim]{def_val_disp}[/]",
+                    f"[bold]Setting Type:[/]   [dim]{cur_spec.setting_type}[/]",
+                ]
+                if cur_spec.options:
+                    opt_parts = [
+                        f"[bold {c['ok']}]{o}[/]" if str(o) == str(cur_val) else f"[dim]{o}[/]"
+                        for o in cur_spec.options
+                    ]
+                    right_blocks.append(f"[bold]Options:[/]        " + " · ".join(opt_parts))
+                right_blocks.extend([
+                    "",
+                    f"[bold {c['accent']}]Tooltip / Description[/]",
+                    cur_spec.description or "No description provided.",
+                    "",
+                    Rule(style="dim"),
+                    f"[bold]Config File:[/]    [dim]{PLUGIN_CONFIG_FILE}[/]",
+                ])
+
+                self._ui_render_split_frame(
+                    f"CONFIGURE: {str(pmeta.get('name', active_slug)).upper()}",
+                    f"TOOLTIP · plugin:{active_slug}",
+                    left_rows,
+                    right_blocks,
+                    [
+                        ("↑/↓", "nav"),
+                        ("Space/Enter", "toggle/edit"),
+                        ("x", "reset option"),
+                        ("R", "reset all"),
+                        ("Esc", "back"),
+                    ],
+                    status_banner=status_msg,
+                )
+                status_msg = ""
+
+                key = read_key()
+                if key == "RESIZE":
+                    continue
+                if key.startswith("MOUSE_CLICK:"):
+                    parts_m = key.split(":")
+                    if len(parts_m) == 4 and parts_m[1] == "0":
+                        act = self._handle_global_mouse_click(int(parts_m[2]), int(parts_m[3]))
+                        if act and act.startswith("TAB:"):
+                            return
+                        if act and act.startswith("ROW:"):
+                            clicked_i = int(act.split(":")[1])
+                            if 0 <= clicked_i < len(specs):
+                                opt_idx = clicked_i
+                    continue
+                if key in ("ESC", "q", "Q"):
+                    if initial_slug:
+                        return
+                    active_slug = None
+                    continue
+                elif key == "UP":
+                    opt_idx = (opt_idx - 1) % len(specs)
+                elif key == "DOWN":
+                    opt_idx = (opt_idx + 1) % len(specs)
+                elif key in ("x", "X"):
+                    PLUGIN_REGISTRY.reset_plugin_setting(active_slug, cur_spec.key)
+                    status_msg = f"Reset '{cur_spec.label}' to default"
+                elif key == "R":
+                    PLUGIN_REGISTRY.reset_all_plugin_settings(active_slug)
+                    status_msg = f"Reset all settings for '{active_slug}' to defaults"
+                elif key in ("ENTER", " "):
+                    st = cur_spec.setting_type
+                    if st == "bool":
+                        new_v = not bool(cur_val)
+                        PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, new_v)
+                        status_msg = f"{cur_spec.label}: {'ON' if new_v else 'OFF'}"
+                    elif st == "select" and cur_spec.options:
+                        opts = cur_spec.options
+                        cur_i = opts.index(cur_val) if cur_val in opts else -1
+                        new_v = opts[(cur_i + 1) % len(opts)]
+                        PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, new_v)
+                        status_msg = f"{cur_spec.label}: {new_v}"
+                    elif st == "secret":
+                        val = self._prompt_line_field(cur_spec.label, str(cur_val or ""), mask=True)
+                        PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, val)
+                        status_msg = f"Updated {cur_spec.label}"
+                    elif st == "int":
+                        val = self._prompt_line_field(cur_spec.label, str(cur_val))
+                        try:
+                            iv = int(val)
+                            if cur_spec.min_val is not None:
+                                iv = max(int(cur_spec.min_val), iv)
+                            if cur_spec.max_val is not None:
+                                iv = min(int(cur_spec.max_val), iv)
+                            PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, iv)
+                            status_msg = f"{cur_spec.label}: {iv}"
+                        except ValueError:
+                            status_msg = "Invalid integer value."
+                    elif st == "float":
+                        val = self._prompt_line_field(cur_spec.label, str(cur_val))
+                        try:
+                            fv = float(val)
+                            if cur_spec.min_val is not None:
+                                fv = max(float(cur_spec.min_val), fv)
+                            if cur_spec.max_val is not None:
+                                fv = min(float(cur_spec.max_val), fv)
+                            PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, fv)
+                            status_msg = f"{cur_spec.label}: {fv}"
+                        except ValueError:
+                            status_msg = "Invalid numeric value."
+                    else:
+                        val = self._prompt_line_field(cur_spec.label, str(cur_val or ""))
+                        PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, val)
+                        status_msg = f"Updated {cur_spec.label}"
+
     def run_plugin_tab(self, tab_name: str) -> None:
         status_msg = ""
         while self.active_tab == tab_name:
@@ -10969,9 +13509,17 @@ class LocalAICLI:
             right_blocks: List[Any] = []
             subtitle = f"plugin:{spec.plugin}"
             keycaps: List[tuple[str, str]] = [("←/→", "tabs"), ("r", "reload plugin")]
+            api = PLUGIN_REGISTRY.get_api(spec.plugin)
 
             try:
-                res = spec.render_fn(self) if spec.render_fn.__code__.co_argcount >= 1 else spec.render_fn()
+                sig = inspect.signature(spec.render_fn)
+                n_p = len(sig.parameters)
+                if n_p >= 2:
+                    res = spec.render_fn(self, api)
+                elif n_p == 1:
+                    res = spec.render_fn(self)
+                else:
+                    res = spec.render_fn()
                 if isinstance(res, dict):
                     subtitle = str(res.get("subtitle", subtitle))
                     left_rows = list(res.get("left_rows") or [])
@@ -11010,12 +13558,22 @@ class LocalAICLI:
                     act = self._handle_global_mouse_click(int(parts_m[2]), int(parts_m[3]))
                     if act and act.startswith("TAB:"):
                         return
-                    if act and act.startswith("ROW:"):
+                    if act and act.startswith("ROW:") and callable(spec.on_key):
                         clicked_i = int(act.split(":")[1])
-                        if "idx" in locals():
-                            idx = clicked_i
-                        elif "view_idx" in locals():
-                            view_idx = clicked_i
+                        try:
+                            ksig = inspect.signature(spec.on_key)
+                            kn = len(ksig.parameters)
+                            row_ev = f"MOUSE_ROW:{clicked_i}"
+                            if kn >= 3:
+                                ret = spec.on_key(row_ev, self, api)
+                            elif kn == 2:
+                                ret = spec.on_key(row_ev, self)
+                            else:
+                                ret = spec.on_key(row_ev)
+                            if isinstance(ret, str) and ret:
+                                status_msg = ret
+                        except Exception as exc:
+                            status_msg = f"Mouse handler error: {exc}"
                 continue
             if key == "LEFT":
                 self.switch_tab(-1)
@@ -11026,7 +13584,14 @@ class LocalAICLI:
                 status_msg = f"Reloaded plugin:{spec.plugin}"
             elif callable(spec.on_key):
                 try:
-                    ret = spec.on_key(key, self) if spec.on_key.__code__.co_argcount >= 2 else spec.on_key(key)
+                    ksig = inspect.signature(spec.on_key)
+                    kn = len(ksig.parameters)
+                    if kn >= 3:
+                        ret = spec.on_key(key, self, api)
+                    elif kn == 2:
+                        ret = spec.on_key(key, self)
+                    else:
+                        ret = spec.on_key(key)
                     if isinstance(ret, str) and ret:
                         status_msg = ret
                 except Exception as exc:

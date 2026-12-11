@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 import argparse
 import atexit
@@ -4379,6 +4379,7 @@ class LocalAICLI:
         self.session_name = "default"
         self.pending_images: List[Dict[str, Any]] = []
         self._last_nav_hits: List[Tuple[int, int, str]] = []
+        self._tab_scroll_offset: int = 0
         self._last_split_hits: List[Tuple[int, int, int, int, int]] = []
         self._active_spinners: List[Dict[str, Any]] = []
         self._spinner_task: Optional[asyncio.Task] = None
@@ -5051,6 +5052,12 @@ class LocalAICLI:
             return None
         for x1, x2, tab_name in getattr(self, "_last_nav_hits", []):
             if row in (1, 2) and x1 <= col <= x2:
+                if tab_name == "__SCROLL_LEFT__":
+                    self.switch_tab(-1)
+                    return f"TAB:{self.active_tab}"
+                if tab_name == "__SCROLL_RIGHT__":
+                    self.switch_tab(1)
+                    return f"TAB:{self.active_tab}"
                 self.active_tab = tab_name
                 return f"TAB:{tab_name}"
         for r_y1, r_y2, c_x1, c_x2, item_idx in getattr(self, "_last_split_hits", []):
@@ -5631,6 +5638,56 @@ class LocalAICLI:
     # --------------------------------------------------------------------------
     # 2. CENTERED HEADER & TAB BAR (UNIVERSAL SCREEN-SPACE GRADIENT)
     # --------------------------------------------------------------------------
+    def _compute_visible_tab_window(
+        self, all_tabs: List[str], sep: str, max_width: int
+    ) -> Tuple[int, int, bool, bool]:
+        """Compute (start_idx, end_idx, has_left, has_right) so the tab strip stays on 1 line
+        and slides horizontally to keep self.active_tab visible as you navigate with ←/→."""
+        n = len(all_tabs)
+        if n == 0:
+            self._tab_scroll_offset = 0
+            return 0, 0, False, False
+
+        labels = [t.upper() for t in all_tabs]
+        sep_w = cell_len(sep)
+        full_w = sum(cell_len(lbl) for lbl in labels) + sep_w * max(0, n - 1)
+        if full_w <= max_width:
+            self._tab_scroll_offset = 0
+            return 0, n, False, False
+
+        arrow_w = 2  # "◀ " or " ▶"
+
+        def _fit_end(start_i: int) -> int:
+            left_pad = arrow_w if start_i > 0 else 0
+            used = left_pad
+            end_i = start_i
+            for i in range(start_i, n):
+                add = cell_len(labels[i]) + (sep_w if i > start_i else 0)
+                right_pad = arrow_w if (i + 1) < n else 0
+                if i == start_i or (used + add + right_pad <= max_width):
+                    used += add
+                    end_i = i + 1
+                else:
+                    break
+            return max(start_i + 1, end_i)
+
+        active_i = all_tabs.index(self.active_tab) if self.active_tab in all_tabs else 0
+        start = max(0, min(getattr(self, "_tab_scroll_offset", 0), n - 1))
+
+        # Slide left if active tab moved before the current viewport
+        if active_i < start:
+            start = active_i
+        # Slide right until active tab fits inside the current viewport
+        while _fit_end(start) <= active_i and start < active_i:
+            start += 1
+        # Pull left if extra room opened up on the right (e.g. wider terminal)
+        while start > 0 and _fit_end(start - 1) >= n:
+            start -= 1
+
+        self._tab_scroll_offset = start
+        end = _fit_end(start)
+        return start, end, start > 0, end < n
+
     def render_header(self) -> None:
         w = self.console.width
         c = self.colors
@@ -5672,14 +5729,20 @@ class LocalAICLI:
                 c.get("grad_end", "#ab04d9"),
             ]
             all_tabs = get_all_tabs()
-            tab_strip = Text()
-            for idx, t in enumerate(all_tabs):
+            ag_budget = max(16, w - 32)
+            st_i, en_i, has_l, has_r = self._compute_visible_tab_window(all_tabs, " · ", ag_budget)
+            tab_strip = Text(no_wrap=True)
+            if has_l:
+                tab_strip.append("◀ ", style=f"bold {c['accent']}")
+            for idx, t in enumerate(all_tabs[st_i:en_i]):
                 if idx > 0:
                     tab_strip.append(" · ", style="dim")
                 if t == self.active_tab:
                     tab_strip.append(t.upper(), style=f"bold {c['accent']}")
                 else:
                     tab_strip.append(t.lower(), style="dim")
+            if has_r:
+                tab_strip.append(" ▶", style=f"bold {c['accent']}")
 
             info_rows: List[Text] = [
                 Text.assemble(("Thule CLI", f"bold {c['accent']}"), ("  [", "dim"), (self.config.theme, "dim"), ("]", "dim")),
@@ -5691,10 +5754,11 @@ class LocalAICLI:
                 Text("(←/→ tabs | Tab agent | Ctrl+P commands)", style="dim"),
             ]
             for i in range(7):
-                line = Text("  ")
+                line = Text("  ", no_wrap=True)
                 line.append(emblem_rows[i], style=f"bold {row_colors[i]}")
                 line.append("   ")
                 line.append_text(info_rows[i])
+                line.truncate(w, overflow="ellipsis")
                 self.console.print(line)
             if ly.get("header_rule", "line") != "none":
                 self.console.print(Rule(style="dim"))
@@ -5705,31 +5769,55 @@ class LocalAICLI:
         meta_pos = str(ly.get("meta_position", "below"))
         show_rule = str(ly.get("header_rule", "line")) != "none"
 
-        suffix = "    (←/→ tabs | Tab agent | Ctrl+P commands)"
         all_tabs = get_all_tabs()
-        plain_nav = sep.join(t.upper() for t in all_tabs) + suffix
+        if w >= 84:
+            suffix = "    (←/→ tabs | Tab agent | Ctrl+P commands)"
+        elif w >= 56:
+            suffix = "   (←/→ tabs | Ctrl+P)"
+        elif w >= 36:
+            suffix = "  (←/→)"
+        else:
+            suffix = ""
+
+        tabs_budget = max(12, w - cell_len(suffix))
+        st_i, en_i, has_l, has_r = self._compute_visible_tab_window(all_tabs, sep, tabs_budget)
+        vis_tabs = all_tabs[st_i:en_i]
+
+        plain_vis = ("◀ " if has_l else "") + sep.join(t.upper() for t in vis_tabs) + (" ▶" if has_r else "") + suffix
+        plain_w = min(w, cell_len(plain_vis))
         nav_start_col = (
             0 if align_mode == "left"
-            else (max(0, w - len(plain_nav)) if align_mode == "right" else max(0, (w - len(plain_nav)) // 2))
+            else (max(0, w - plain_w) if align_mode == "right" else max(0, (w - plain_w) // 2))
         )
 
-        nav = Text()
+        nav = Text(no_wrap=True)
         cursor = 0
         self._last_nav_hits = []
-        for i, t in enumerate(all_tabs):
+        if has_l:
+            self._last_nav_hits.append((nav_start_col + cursor + 1, nav_start_col + cursor + 2, "__SCROLL_LEFT__"))
+            nav.append("◀ ", style=f"bold {c['accent']}")
+            cursor += 2
+        for i, t in enumerate(vis_tabs):
             if i > 0:
                 nav.append(sep, style="dim")
-                cursor += len(sep)
+                cursor += cell_len(sep)
             label = t.upper()
+            lbl_w = cell_len(label)
             x_start = nav_start_col + cursor + 1
-            x_end = x_start + len(label) - 1
+            x_end = x_start + lbl_w - 1
             self._last_nav_hits.append((x_start, x_end, t))
             if t == self.active_tab:
                 nav.append_text(universal_gradient_text(label, self.colors, nav_start_col + cursor, w, bold=True))
             else:
                 nav.append(label, style="dim")
-            cursor += len(label)
-        nav.append(suffix, style="dim")
+            cursor += lbl_w
+        if has_r:
+            self._last_nav_hits.append((nav_start_col + cursor + 1, nav_start_col + cursor + 2, "__SCROLL_RIGHT__"))
+            nav.append(" ▶", style=f"bold {c['accent']}")
+            cursor += 2
+        if suffix:
+            nav.append(suffix, style="dim")
+        nav.truncate(w, overflow="ellipsis")
 
         exec_tag = f" | mode:{self.config.execution_mode.upper()}"
         auto_tag = " | AUTO" if self.config.auto_approve else ""
@@ -5739,15 +5827,17 @@ class LocalAICLI:
         left_part = f"{target_info} | "
         right_part = f" | skills:{skills_str}{exec_tag}{auto_tag}{task_tag}{cp_tag}"
         plain_meta = left_part + mode_label + right_part
+        meta_w = min(w, cell_len(plain_meta))
         meta_start_col = (
             0 if align_mode == "left"
-            else (max(0, w - len(plain_meta)) if align_mode == "right" else max(0, (w - len(plain_meta)) // 2))
+            else (max(0, w - meta_w) if align_mode == "right" else max(0, (w - meta_w) // 2))
         )
 
-        meta = Text()
+        meta = Text(no_wrap=True)
         meta.append(left_part, style="dim")
-        meta.append_text(universal_gradient_text(mode_label, self.colors, meta_start_col + len(left_part), w, bold=False))
+        meta.append_text(universal_gradient_text(mode_label, self.colors, meta_start_col + cell_len(left_part), w, bold=False))
         meta.append(right_part, style="dim")
+        meta.truncate(w, overflow="ellipsis")
 
         if meta_pos == "top":
             self.console.print(self._align_renderable(meta, align_mode))
@@ -8308,6 +8398,9 @@ class LocalAICLI:
             self.config.execution_mode,
             bool(self.config.auto_approve),
             tuple(self.config.active_skills),
+            tuple(get_all_tabs()),
+            self.active_tab,
+            getattr(self, "_tab_scroll_offset", 0),
             len(self.tasks),
             done_t,
             len(self.checkpoints),

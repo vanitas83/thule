@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.8"
+__version__ = "1.0.9"
 
 import argparse
 import atexit
@@ -720,6 +720,7 @@ GLOBAL_MEMORY_FILE = BASE_DIR / "MEMORY.md"
 MCP_CONFIG_FILE = BASE_DIR / "mcp.json"
 PLUGIN_CONFIG_FILE = BASE_DIR / "plugin_config.json"
 PLUGIN_STORE_STATE_FILE = BASE_DIR / "plugin_store_state.json"
+DEFAULT_PLUGIN_STORE_REPO = "https://github.com/vanitas83/plugins"
 LOGO_LINES = [
     "   )=(",
     "   ( )",
@@ -1058,7 +1059,7 @@ class Config:
     web_search_eagerness: str = "high"  # "low" | "medium" | "high"
     web_search_gatekeeper_model: str = ""
     # Plugin Store (GitHub repository) settings:
-    plugin_store_repo: str = ""  # e.g. "owner/repo" or "https://github.com/owner/repo"
+    plugin_store_repo: str = DEFAULT_PLUGIN_STORE_REPO
     plugin_store_branch: str = "main"
     plugin_store_token: str = ""
 
@@ -1068,7 +1069,10 @@ class Config:
         if CONFIG_FILE.exists():
             try:
                 data = json.loads(CONFIG_FILE.read_text())
-                return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+                cfg = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+                if not (cfg.plugin_store_repo or "").strip():
+                    cfg.plugin_store_repo = DEFAULT_PLUGIN_STORE_REPO
+                return cfg
             except Exception:
                 pass
         return cls()
@@ -12498,11 +12502,11 @@ class LocalAICLI:
                 self.config.theme = "default"
 
             plugin_cnt = len(PLUGIN_REGISTRY.plugins)
-            store_repo_disp = self.config.plugin_store_repo or "(not set)"
+            store_repo_disp = self.config.plugin_store_repo or DEFAULT_PLUGIN_STORE_REPO
             items: List[Dict[str, Any]] = [
                 {"key": "theme", "label": "Visual Theme", "val": self.config.theme, "default": "default", "desc": f"Cycles color & gradient palettes from {THEMES_DIR}."},
                 {"key": "plugin_store", "label": "Plugin Store", "val": f"{plugin_cnt} installed", "default": "Manage & Configure", "desc": "Open the Plugin Store to install plugins from a GitHub repo, manage & update installed plugins, and configure plugin settings."},
-                {"key": "plugin_store_repo", "label": "Plugin Store GitHub Repo", "val": store_repo_disp, "default": "owner/repo", "desc": "GitHub repository (e.g. 'owner/repo' or 'https://github.com/owner/repo') or local path used by the Plugin Store to browse, download, and update plugins."},
+                {"key": "plugin_store_repo", "label": "Plugin Store GitHub Repo", "val": store_repo_disp, "default": DEFAULT_PLUGIN_STORE_REPO, "desc": "GitHub repository (default: https://github.com/vanitas83/plugins) used by the Plugin Store to browse, download, and update plugins."},
                 {"key": "plugin_store_branch", "label": "Plugin Store Branch", "val": self.config.plugin_store_branch or "main", "default": "main", "desc": "Git branch or tag to fetch plugin manifests and files from in the configured GitHub repository."},
                 {"key": "plugin_store_token", "label": "GitHub Store Token", "val": "***" if self.config.plugin_store_token else "(none)", "default": "(none)", "desc": "Optional GitHub Personal Access Token for private plugin repos or higher API rate limits (also reads GITHUB_TOKEN)."},
                 {"key": "provider", "label": "Default Provider", "val": self.config.provider, "default": "ollama", "desc": "Backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
@@ -12598,10 +12602,10 @@ class LocalAICLI:
                     self.run_plugin_store()
                     continue
                 elif k == "plugin_store_repo":
-                    val = self._prompt_line_field("Plugin Store GitHub Repo (owner/repo or URL)", self.config.plugin_store_repo)
-                    self.config.plugin_store_repo = val.strip()
+                    val = self._prompt_line_field("Plugin Store GitHub Repo (owner/repo or URL)", self.config.plugin_store_repo or DEFAULT_PLUGIN_STORE_REPO)
+                    self.config.plugin_store_repo = val.strip() or DEFAULT_PLUGIN_STORE_REPO
                     PLUGIN_STORE._catalog_fetched_at = 0.0
-                    status_msg = f"Plugin Store repo: {self.config.plugin_store_repo or '(cleared)'}"
+                    status_msg = f"Plugin Store repo: {self.config.plugin_store_repo}"
                 elif k == "plugin_store_branch":
                     val = self._prompt_line_field("Plugin Store Branch", self.config.plugin_store_branch or "main")
                     if val:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 import argparse
 import atexit
@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from rich.align import Align
 from rich.box import DOUBLE, HEAVY, MINIMAL, ROUNDED, SQUARE
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.layout import Layout
 from rich.markdown import Markdown
@@ -41,6 +42,16 @@ from rich.table import Table
 from rich.text import Text
 
 CHANGELOG: List[Dict[str, Any]] = [
+    {
+        "version": "1.0.5",
+        "date": "2026-12-10",
+        "title": "Strata Provider Support & Native Terminal Emulator Scrolling",
+        "changes": [
+            ("Added", "First-class Strata local inference engine provider (`strata`, default `http://127.0.0.1:8080/v1`) with auto-detection, `/v1/models` & `/health` model discovery, thinking depth (`reasoning_effort` / `enable_thinking`), process telemetry, Settings/wizard support, and CLI `--provider strata`."),
+            ("Improved", "Prompt tab now renders on the main screen buffer with mouse capture disabled so scrolling and text selection are handled natively by the terminal emulator, while clearing pre-Thule scrollback (`\\033[H\\033[2J\\033[3J`) so everything before Thule remains hidden."),
+            ("Improved", "Modals, setup wizard, approval prompts, and non-prompt tabs run in clean alternate-screen overlays that preserve main-screen chat scrollback intact."),
+        ],
+    },
     {
         "version": "1.0.0",
         "date": "2026-12-04",
@@ -105,6 +116,7 @@ else:
 
 _INITIAL_TERMIOS = None
 _TUI_ACTIVE = False
+_IN_ALT_SCREEN = False
 _TERMINAL_RESIZED = False
 
 if os.name != "nt":
@@ -251,8 +263,35 @@ if os.name == "nt":
     _enable_vt_mode_windows()
 
 
+def _write_stdout_all(text: str) -> None:
+    if not text:
+        return
+    data = text.encode("utf-8", errors="replace")
+    try:
+        fd = sys.stdout.fileno()
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                break
+            total += written
+    except Exception:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
+def _with_alt_screen_overlay(enable_mouse: bool = True):
+    def _dec(fn):
+        def _wrapped(self, *args, **kwargs):
+            with self._alt_screen_overlay(enable_mouse=enable_mouse):
+                return fn(self, *args, **kwargs)
+        return _wrapped
+    return _dec
+
+
 def _restore_terminal_state() -> None:
-    global _TUI_ACTIVE
+    global _TUI_ACTIVE, _IN_ALT_SCREEN
     if os.name == "nt":
         _restore_windows_console_mode()
     elif _INITIAL_TERMIOS is not None:
@@ -263,8 +302,11 @@ def _restore_terminal_state() -> None:
     if _TUI_ACTIVE:
         _TUI_ACTIVE = False
         try:
-            sys.stdout.write("\033[?2026l\033[?25h\033[?1006l\033[?1000l\033[?2004l\033[?1049l")
-            sys.stdout.flush()
+            seq = "\033[?2026l\033[?25h\033[?1006l\033[?1000l\033[?2004l"
+            if _IN_ALT_SCREEN:
+                seq += "\033[?1049l"
+                _IN_ALT_SCREEN = False
+            _write_stdout_all(seq)
         except Exception:
             pass
 
@@ -762,6 +804,9 @@ def sanitize_layout(raw: Any) -> Dict[str, Any]:
 
 TABS = ["prompt", "agents", "mcp", "advanced", "history", "settings"]
 
+KNOWN_PROVIDERS = ("ollama", "strata", "llamacpp", "lmstudio", "openrouter", "gemini", "openai")
+LOCAL_PROVIDERS = ("ollama", "strata", "llamacpp", "lmstudio")
+
 PROVIDER_PRESETS: List[Dict[str, str]] = [
     {
         "id": "ollama",
@@ -770,6 +815,14 @@ PROVIDER_PRESETS: List[Dict[str, str]] = [
         "model": "qwen2.5-coder:14b",
         "env_key": "",
         "hint": "Local daemon on port 11434",
+    },
+    {
+        "id": "strata",
+        "label": "Strata (Local)",
+        "url": "http://127.0.0.1:8080/v1",
+        "model": "strata",
+        "env_key": "",
+        "hint": "Local MoE inference engine on port 8080",
     },
     {
         "id": "llamacpp",
@@ -1567,7 +1620,7 @@ Activation:
     "configuration": """# Thule Configuration & Settings Reference
 Files:
 - `~/.local_ai_cli/config.json`: settings for provider, model, temperature, context, execution mode ('build'/'plan'), theme, etc.
-- `~/.local_ai_cli/profiles.json`: saved provider endpoints (Ollama, LM Studio, vLLM, OpenAI, Anthropic, Gemini, etc.).
+- `~/.local_ai_cli/profiles.json`: saved provider endpoints (Ollama, Strata, LM Studio, llama.cpp, vLLM, OpenAI, Anthropic, Gemini, etc.).
 Keyboard shortcuts:
 - Tab / Shift+Tab: switch top-level tabs.
 - Left / Right: toggle focus between Navigator and Inspector panes.
@@ -1576,7 +1629,7 @@ Keyboard shortcuts:
 - Ctrl+R: quick switch agent/workflow.
 - Ctrl+T: quick switch theme.
 - Ctrl+M: quick switch model from endpoint.
-- PageUp / PageDown / Mouse wheel: scroll chat viewport.
+- Terminal scrollbar / Mouse wheel / Shift+PgUp / Shift+PgDn: scroll chat natively in the terminal emulator (pre-Thule scrollback hidden).
 Commands: /help, /changelog, /docs, /create, /mode, /diff, /git, /commit, /map, /artifacts, /rewind, /tasks, /hooks, /plugins, /theme, /sessions, /new, /undo, /redo, /compact, /auto, /init, /export, /editor, /clear, /exit."""
 }
 
@@ -2943,7 +2996,7 @@ def get_system_hardware_info() -> Dict[str, Any]:
         for proc in psutil.process_iter(["pid", "name", "memory_info"]):
             try:
                 pname = (proc.info["name"] or "").lower()
-                if any(k in pname for k in ["ollama", "llama", "vllm", "lmstudio", "text-gen"]):
+                if any(k in pname for k in ["ollama", "strata", "llama", "vllm", "lmstudio", "text-gen"]):
                     mem_mb = proc.info["memory_info"].rss / (1024**2) if proc.info.get("memory_info") else 0
                     info["llm_processes"].append({"pid": proc.info["pid"], "name": proc.info["name"], "mem_mb": mem_mb})
             except Exception:
@@ -3034,6 +3087,14 @@ def apply_thinking_payload(provider: str, model: str, level: str, payload: Dict[
             base_predict = int(opts.get("num_predict", payload.get("max_tokens", 2048)) or 2048)
             mult = {"low": 1.0, "medium": 1.5, "high": 2.5}[lvl]
             opts["num_predict"] = max(base_predict, int(2048 * mult))
+    elif prov == "strata":
+        if lvl == "off":
+            payload["reasoning_effort"] = "none"
+            ctk = dict(payload.get("chat_template_kwargs") or {})
+            ctk["enable_thinking"] = False
+            payload["chat_template_kwargs"] = ctk
+        else:
+            payload["reasoning_effort"] = lvl
     elif prov == "anthropic":
         if lvl == "off":
             payload.pop("thinking", None)
@@ -3080,6 +3141,59 @@ class LocalAICLI:
         self._input_anchor_row = 0
         self._last_input_visual_rows = 1
         self._pause_esc_watcher = False
+        self._in_alt_screen = False
+        self._prompt_screen_initialized = False
+        self._prompt_needs_full_redraw = True
+        self._committed_chat_count = 0
+        self._committed_last_snapshot: Optional[Tuple[Any, ...]] = None
+        self._prompt_header_sig: Optional[Tuple[Any, ...]] = None
+        self._last_prompt_width = 0
+        self._zone_cursor_row = 0
+        self._zone_total_rows = 0
+        self._streaming_block: Optional[Any] = None
+
+    def _hide_pre_thule_scrollback(self) -> None:
+        """Clear visible display and erase pre-Thule scrollback buffer on main screen."""
+        _write_stdout_all("\033[H\033[2J\033[3J")
+
+    def _enter_alt_screen(self, enable_mouse: bool = True) -> None:
+        global _IN_ALT_SCREEN
+        mouse_seq = "\033[?1000h\033[?1006h" if (enable_mouse and self.config.mouse_support) else "\033[?1006l\033[?1000l"
+        if not self._in_alt_screen:
+            _write_stdout_all(f"\033[?1049h\033[?25l\033[H\033[2J{mouse_seq}")
+            self._in_alt_screen = True
+            _IN_ALT_SCREEN = True
+        else:
+            _write_stdout_all(mouse_seq)
+
+    def _enter_main_screen(self) -> None:
+        global _IN_ALT_SCREEN
+        if self._in_alt_screen or _IN_ALT_SCREEN:
+            _write_stdout_all("\033[?1006l\033[?1000l\033[?1049l")
+            self._in_alt_screen = False
+            _IN_ALT_SCREEN = False
+        else:
+            _write_stdout_all("\033[?1006l\033[?1000l")
+
+    def _alt_screen_overlay(self, enable_mouse: bool = True):
+        cli = self
+        class _OverlayCtx:
+            def __init__(self) -> None:
+                self._entered = False
+            def __enter__(self) -> None:
+                if not cli._in_alt_screen:
+                    cli._enter_alt_screen(enable_mouse=enable_mouse)
+                    self._entered = True
+                elif enable_mouse and cli.config.mouse_support:
+                    _write_stdout_all("\033[?1000h\033[?1006h")
+            def __exit__(self, exc_type, exc, tb) -> None:
+                if self._entered:
+                    cli._enter_main_screen()
+        return _OverlayCtx()
+
+    def _invalidate_prompt_screen(self) -> None:
+        self._prompt_needs_full_redraw = True
+        self._prompt_screen_initialized = False
 
     @property
     def colors(self) -> Any:
@@ -3158,7 +3272,7 @@ class LocalAICLI:
     def resolve_endpoint(self, agent: AgentDef) -> tuple[str, str, str, str]:
         provider = (agent.provider.strip() or self.config.provider).lower()
         model = agent.model.strip() or self.config.model
-        if ":" in model and model.split(":", 1)[0].lower() in ("ollama", "gemini", "openrouter", "openai", "llamacpp", "lmstudio"):
+        if ":" in model and model.split(":", 1)[0].lower() in KNOWN_PROVIDERS:
             provider, model = model.split(":", 1)[0].lower(), model.split(":", 1)[1].strip()
         if agent.base_url.strip():
             base_url = agent.base_url.strip().rstrip("/")
@@ -3219,6 +3333,7 @@ class LocalAICLI:
         self.chat_items.clear()
         self.messages.clear()
         self.scroll_offset = 0
+        self._invalidate_prompt_screen()
         self.session_id = datetime.now().strftime("session-%Y%m%d-%H%M%S")
         self.session_name = "default"
         self.prompt_tokens = 0
@@ -3236,6 +3351,7 @@ class LocalAICLI:
         self.completion_tokens = data.get("completion_tokens", 0)
         self.chat_items.clear()
         self.scroll_offset = 0
+        self._invalidate_prompt_screen()
         for m in self.messages:
             role = m.get("role")
             content = (m.get("content") or "").strip()
@@ -3272,14 +3388,13 @@ class LocalAICLI:
             return dt.strftime("%b %d")
         return dt.strftime("%Y-%m-%d")
 
+    @_with_alt_screen_overlay(enable_mouse=True)
     def select_session_menu(self, header_fn=None, centered: bool = True, title: str = "Select Chat Session") -> bool:
         """
         Polished interactive session picker UI with rounded table, relative timestamps,
         active-session badge, live preview panel, '/' search filter, and '[d]' delete.
         """
         self._ensure_sane_tty()
-        sys.stdout.write("\033[?1000h\033[?1006h")
-        sys.stdout.flush()
 
         h_fn = header_fn or self.render_startup_banner
         is_startup = h_fn == self.render_startup_banner
@@ -3707,10 +3822,9 @@ class LocalAICLI:
         except Exception:
             pass
 
+    @_with_alt_screen_overlay(enable_mouse=True)
     def select_menu(self, title: str, options: List[str], header_fn=None, centered: bool = False) -> int:
         self._ensure_sane_tty()
-        sys.stdout.write("\033[?1000h\033[?1006h")
-        sys.stdout.flush()
         idx = 0
         scroll = 0
         while True:
@@ -3812,26 +3926,110 @@ class LocalAICLI:
     # --------------------------------------------------------------------------
     # 1. INTERACTIVE LANDING & ENDPOINT SETUP (LIVE PROBE + PROFILES + TEST)
     # --------------------------------------------------------------------------
+    @staticmethod
+    def _is_strata_response(models_data: Any, health_data: Any = None) -> bool:
+        if isinstance(models_data, list):
+            for m in models_data:
+                if isinstance(m, dict) and str(m.get("owned_by", "")).strip().lower() == "strata":
+                    return True
+        if isinstance(health_data, dict):
+            if "max_context" in health_data or ("loaded" in health_data and ("model" in health_data or "images" in health_data)):
+                return True
+        return False
+
     def _probe_endpoints(self) -> Dict[str, Dict[str, Any]]:
-        targets = {
-            "ollama": "http://localhost:11434/v1",
-            "llamacpp": "http://localhost:8080/v1",
-            "lmstudio": "http://localhost:1234/v1",
-        }
+        strata_default_url = "http://127.0.0.1:8080/v1"
+        strata_url = (
+            self.config.base_url.rstrip("/")
+            if self.config.provider == "strata" and self.config.base_url
+            else strata_default_url
+        )
         results: Dict[str, Dict[str, Any]] = {}
         with httpx.Client(timeout=0.45) as client:
-            for pid, url in targets.items():
+            # 1. Dedicated local ports (Ollama, LM Studio)
+            for pid, url in (
+                ("ollama", "http://localhost:11434/v1"),
+                ("lmstudio", "http://localhost:1234/v1"),
+            ):
                 t0 = time.perf_counter()
                 try:
                     r = client.get(f"{url}/models")
                     ms = int((time.perf_counter() - t0) * 1000)
                     if r.status_code == 200:
                         models = [m.get("id") for m in r.json().get("data", []) if m.get("id")]
-                        results[pid] = {"online": True, "models": models, "ms": ms}
+                        results[pid] = {"online": True, "models": models, "ms": ms, "url": url}
                         continue
                 except Exception:
                     pass
-                results[pid] = {"online": False, "models": [], "ms": 0}
+                results[pid] = {"online": False, "models": [], "ms": 0, "url": url}
+
+            # 2. Port 8080 shared default between Strata and llama.cpp
+            def _probe_8080_like(url: str) -> tuple[bool, bool, List[str], int]:
+                t0 = time.perf_counter()
+                root = url.rstrip("/")
+                if root.endswith("/v1"):
+                    root = root[:-3]
+                models_data: List[Any] = []
+                models: List[str] = []
+                online = False
+                is_strata = False
+                try:
+                    r = client.get(f"{url.rstrip('/')}/models")
+                    ms = int((time.perf_counter() - t0) * 1000)
+                    if r.status_code == 200:
+                        online = True
+                        body = r.json()
+                        models_data = body.get("data", []) if isinstance(body, dict) else []
+                        models = [m.get("id") for m in models_data if isinstance(m, dict) and m.get("id")]
+                        is_strata = self._is_strata_response(models_data)
+                except Exception:
+                    ms = 0
+                if not is_strata:
+                    try:
+                        rh = client.get(f"{root}/health")
+                        if rh.status_code == 200:
+                            hdata = rh.json()
+                            if self._is_strata_response(models_data, hdata):
+                                is_strata = True
+                                online = True
+                                if not ms:
+                                    ms = int((time.perf_counter() - t0) * 1000)
+                                hm = hdata.get("model") if isinstance(hdata, dict) else None
+                                if hm and hm not in models:
+                                    models.append(str(hm))
+                    except Exception:
+                        pass
+                return online, is_strata, models, ms
+
+            # Probe port 8080 once for shared default
+            on_8080, is_strata_8080, mods_8080, ms_8080 = _probe_8080_like(strata_default_url)
+            if strata_url.rstrip("/") != strata_default_url and strata_url.rstrip("/") != "http://localhost:8080/v1":
+                on_custom, is_strata_custom, mods_custom, ms_custom = _probe_8080_like(strata_url)
+                results["strata"] = {
+                    "online": on_custom,
+                    "models": mods_custom,
+                    "ms": ms_custom,
+                    "url": strata_url,
+                }
+                results["llamacpp"] = {
+                    "online": on_8080 and not is_strata_8080,
+                    "models": mods_8080 if (on_8080 and not is_strata_8080) else [],
+                    "ms": ms_8080 if (on_8080 and not is_strata_8080) else 0,
+                    "url": "http://localhost:8080/v1",
+                }
+            else:
+                results["strata"] = {
+                    "online": on_8080 and is_strata_8080,
+                    "models": mods_8080 if (on_8080 and is_strata_8080) else [],
+                    "ms": ms_8080 if (on_8080 and is_strata_8080) else 0,
+                    "url": strata_default_url,
+                }
+                results["llamacpp"] = {
+                    "online": on_8080 and not is_strata_8080,
+                    "models": mods_8080 if (on_8080 and not is_strata_8080) else [],
+                    "ms": ms_8080 if (on_8080 and not is_strata_8080) else 0,
+                    "url": "http://localhost:8080/v1",
+                }
         return results
 
     def _fetch_models_for(self, base_url: str, api_key: str = "") -> tuple[bool, List[str], str]:
@@ -3839,17 +4037,46 @@ class LocalAICLI:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         models: List[str] = []
+        root = base_url.rstrip("/")
+        if root.endswith("/v1"):
+            root = root[:-3]
         try:
             with httpx.Client(timeout=4.0) as client:
                 r = client.get(f"{base_url.rstrip('/')}/models", headers=headers)
                 if r.status_code == 200:
-                    for m in r.json().get("data", []):
+                    data = r.json().get("data", [])
+                    ctx_note = ""
+                    is_strata = self._is_strata_response(data)
+                    for m in data:
+                        if not isinstance(m, dict):
+                            continue
                         mid = m.get("id")
                         if mid and mid not in models:
                             models.append(mid)
-                    return True, models, f"Connected ({len(models)} models)"
+                        meta = m.get("meta")
+                        if isinstance(meta, dict) and meta.get("n_ctx") and not ctx_note:
+                            try:
+                                ctx_note = f" · ctx {int(meta['n_ctx']):,}"
+                            except Exception:
+                                pass
+                    if not models:
+                        try:
+                            rh = client.get(f"{root}/health", headers=headers)
+                            if rh.status_code == 200:
+                                hd = rh.json()
+                                if self._is_strata_response(data, hd):
+                                    is_strata = True
+                                    if isinstance(hd, dict):
+                                        if hd.get("model"):
+                                            models.append(str(hd["model"]))
+                                        if hd.get("max_context") and not ctx_note:
+                                            ctx_note = f" · ctx {int(hd['max_context']):,}"
+                        except Exception:
+                            pass
+                    if is_strata:
+                        return True, models, f"Connected to Strata ({len(models)} models{ctx_note})"
+                    return True, models, f"Connected ({len(models)} models{ctx_note})"
                 if "11434" in base_url:
-                    root = base_url.rstrip("/").replace("/v1", "")
                     r2 = client.get(f"{root}/api/tags")
                     if r2.status_code == 200:
                         for m in r2.json().get("models", []):
@@ -3857,11 +4084,28 @@ class LocalAICLI:
                             if mname and mname not in models:
                                 models.append(mname)
                         return True, models, f"Connected via Ollama API ({len(models)} models)"
+                try:
+                    rh = client.get(f"{root}/health", headers=headers)
+                    if rh.status_code == 200:
+                        hd = rh.json()
+                        if self._is_strata_response([], hd) and isinstance(hd, dict):
+                            if hd.get("model"):
+                                models.append(str(hd["model"]))
+                            ctx_note = f" · ctx {int(hd['max_context']):,}" if hd.get("max_context") else ""
+                            return True, models, f"Connected to Strata ({len(models)} models{ctx_note})"
+                except Exception:
+                    pass
                 return False, [], f"HTTP {r.status_code}"
         except Exception as exc:
             return False, [], str(exc)[:60]
 
     def _prompt_line_field(self, label: str, initial: str, mask: bool = False) -> str:
+        if not self._in_alt_screen:
+            with self._alt_screen_overlay(enable_mouse=False):
+                self.clear()
+                self.render_header()
+                self.console.print()
+                return self._prompt_line_field(label, initial, mask=mask)
         buf = initial
         cursor = len(buf)
         reveal = not mask
@@ -3924,6 +4168,7 @@ class LocalAICLI:
             )
         )
 
+    @_with_alt_screen_overlay(enable_mouse=True)
     def run_setup(self) -> None:
         probes = self._probe_endpoints()
         idx = 0
@@ -4649,7 +4894,7 @@ class LocalAICLI:
 
     def _apply_provider_model(self, spec: str) -> str:
         s = spec.strip()
-        if ":" in s and s.split(":", 1)[0].lower() in ("ollama", "gemini", "openrouter", "openai", "llamacpp", "lmstudio"):
+        if ":" in s and s.split(":", 1)[0].lower() in KNOWN_PROVIDERS:
             prov, mod = s.split(":", 1)[0].lower(), s.split(":", 1)[1].strip()
             preset = next((p for p in PROVIDER_PRESETS if p["id"] == prov), None)
             self.config.provider = prov
@@ -4658,13 +4903,14 @@ class LocalAICLI:
                 self.config.base_url = preset["url"].rstrip("/")
             if prov == "gemini" and os.environ.get("GEMINI_API_KEY"):
                 self.config.api_key = os.environ["GEMINI_API_KEY"]
-            elif prov in ("ollama", "llamacpp", "lmstudio"):
+            elif prov in LOCAL_PROVIDERS:
                 self.config.api_key = ""
         else:
             self.config.model = s
         self.config.save()
         return f"{self.config.provider}:{self.config.model}"
 
+    @_with_alt_screen_overlay(enable_mouse=True)
     def switch_model_picker(self) -> None:
         entries: List[tuple[str, str]] = []
         # 1. Local Ollama models
@@ -4673,14 +4919,27 @@ class LocalAICLI:
             cur = " (current)" if (self.config.provider == "ollama" and self.config.model == m) else ""
             entries.append((f"ollama:{m}", f"[ollama] {m}{cur}"))
 
-        # 2. Currently configured endpoint if not localhost Ollama
-        if self.config.base_url.rstrip("/") != "http://localhost:11434/v1":
+        # 2. Local Strata models (auto-detected on default port 8080 if running Strata)
+        ok_st, st_mods, st_msg = self._fetch_models_for("http://127.0.0.1:8080/v1", "")
+        if ok_st and "Strata" in st_msg:
+            for m in st_mods:
+                cur = " (current)" if (self.config.provider == "strata" and self.config.model == m) else ""
+                if not any(spec == f"strata:{m}" for spec, _ in entries):
+                    entries.append((f"strata:{m}", f"[strata] {m}{cur}"))
+
+        # 3. Currently configured endpoint if not already covered
+        cur_url_norm = self.config.base_url.rstrip("/")
+        if cur_url_norm not in ("http://localhost:11434/v1", "http://127.0.0.1:8080/v1") or (
+            cur_url_norm == "http://127.0.0.1:8080/v1" and not (ok_st and "Strata" in st_msg)
+        ):
             _, cur_mods, _ = self._fetch_models_for(self.config.base_url, self.config.api_key)
             for m in cur_mods:
                 cur = " (current)" if self.config.model == m else ""
-                entries.append((f"{self.config.provider}:{m}", f"[{self.config.provider}] {m}{cur}"))
+                spec = f"{self.config.provider}:{m}"
+                if not any(es == spec for es, _ in entries):
+                    entries.append((spec, f"[{self.config.provider}] {m}{cur}"))
 
-        # 3. Gemini API models (discovered if GEMINI_API_KEY is set, plus standard models)
+        # 4. Gemini API models (discovered if GEMINI_API_KEY is set, plus standard models)
         gem_key = (self.config.api_key if self.config.provider == "gemini" else "") or os.environ.get("GEMINI_API_KEY", "")
         gem_url = "https://generativelanguage.googleapis.com/v1beta/openai"
         gem_mods: List[str] = []
@@ -4695,7 +4954,7 @@ class LocalAICLI:
                 cur = " (current)" if (self.config.provider == "gemini" and self.config.model == gm) else ""
                 entries.append((f"gemini:{gm}", f"[gemini] {gm}{cur}"))
 
-        options = [lbl for _, lbl in entries] + ["+ Enter custom provider:model (e.g. ollama:qwen3:8b or gemini:gemini-2.5-pro)..."]
+        options = [lbl for _, lbl in entries] + ["+ Enter custom provider:model (e.g. ollama:qwen3:8b, strata:qwen3.8-flash-next, or gemini:gemini-2.5-pro)..."]
         idx = self.select_menu(
             f"Select Active Model (current: {self.config.provider}:{self.config.model}):",
             options,
@@ -4793,16 +5052,23 @@ class LocalAICLI:
                     termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, _INITIAL_TERMIOS)
             except Exception:
                 saved_tty = None
+        was_in_alt = self._in_alt_screen
         try:
-            sys.stdout.write("\033[?25h\033[?1006l\033[?1000l\033[?2004l\033[?1049l")
-            sys.stdout.flush()
+            seq = "\033[?25h\033[?1006l\033[?1000l\033[?2004l"
+            if was_in_alt:
+                seq += "\033[?1049l"
+            _write_stdout_all(seq)
             subprocess.call([*shlex.split(editor), str(tmp)])
         finally:
             if os.name == "nt":
                 _enable_vt_mode_windows()
             if _TUI_ACTIVE:
-                sys.stdout.write("\033[?1049h\033[?2004h\033[?1000h\033[?1006h\033[?25l")
-                sys.stdout.flush()
+                if was_in_alt:
+                    mouse_seq = "\033[?1000h\033[?1006h" if self.config.mouse_support else ""
+                    _write_stdout_all(f"\033[?1049h\033[?2004h{mouse_seq}\033[?25l")
+                else:
+                    _write_stdout_all("\033[?2004h\033[?1006l\033[?1000l")
+                    self._invalidate_prompt_screen()
             if saved_tty is not None:
                 try:
                     termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_tty)
@@ -5035,10 +5301,9 @@ class LocalAICLI:
             await self._stop_thinking_spinner(spin_id)
 
 
+    @_with_alt_screen_overlay(enable_mouse=True)
     def show_help_modal(self) -> None:
         self._ensure_sane_tty()
-        sys.stdout.write("\033[?1000h\033[?1006h")
-        sys.stdout.flush()
 
         all_cmds = self._all_slash_commands()
         builtin_set = {c for c, _ in self.SLASH_COMMANDS} | {
@@ -5066,7 +5331,7 @@ class LocalAICLI:
             ("Ctrl+X <k>", "KEY", "Quick chords: n=new, l=sessions, c=compact, u=undo, r=redo, m=models, t=theme, d=diff, g=git, y=copy"),
             ("Esc", "KEY", "Interrupt active model generation or tool execution"),
             ("← / →", "KEY", "Switch top navigation tabs (PROMPT, AGENTS, ADVANCED, HISTORY, SETTINGS, plugin tabs)"),
-            ("PgUp / PgDn", "KEY", "Scroll chat history or paginated lists"),
+            ("Terminal Scroll", "KEY", "Use terminal wheel, scrollbar, or Shift+PgUp/PgDn to scroll Prompt history"),
         ]
         for cmd, cat, desc in ref_items:
             rows.append({"cmd": cmd, "cat": cat, "desc": desc})
@@ -5210,10 +5475,9 @@ class LocalAICLI:
             elif key in ("ESC", "ENTER", "q", "Q"):
                 return
 
+    @_with_alt_screen_overlay(enable_mouse=True)
     def show_changelog_modal(self, header_fn=None) -> None:
         self._ensure_sane_tty()
-        sys.stdout.write("\033[?1000h\033[?1006h")
-        sys.stdout.flush()
 
         h_fn = header_fn or self.render_header
         is_startup = header_fn is not None and header_fn == self.render_startup_banner
@@ -5349,6 +5613,7 @@ class LocalAICLI:
             self.chat_items.clear()
             self.messages.clear()
             self.scroll_offset = 0
+            self._invalidate_prompt_screen()
             self.session_id = datetime.now().strftime("session-%Y%m%d-%H%M%S")
             return True
         if cmd == "/docs":
@@ -5818,6 +6083,7 @@ class LocalAICLI:
                 self.messages.clear()
                 self.checkpoints.clear()
                 self.scroll_offset = 0
+                self._invalidate_prompt_screen()
                 self.session_id = datetime.now().strftime("session-%Y%m%d-%H%M%S")
                 self.session_name = sarg or "session"
                 self.chat_items.append(f"[{self.colors['ok']}]Started new session: [bold]{self.session_name}[/] ({self.session_id})[/]")
@@ -6122,48 +6388,7 @@ class LocalAICLI:
         return max(1, rows)
 
     def _redraw_input_line(self, buf: str, cursor: int) -> None:
-        w = max(20, self.console.width)
-        ghost = self._slash_prediction(buf) if cursor == len(buf) else ""
-
-        if self._input_anchor_row > 0:
-            sys.stdout.write(f"\033[{self._input_anchor_row};1H\033[J")
-        else:
-            sys.stdout.write("\r\033[J")
-
-        for idx, ln in enumerate(buf.split("\n")):
-            sys.stdout.write(f"> {ln}" if idx == 0 else f"\n· {ln}")
-        if ghost:
-            sys.stdout.write(f"\033[2m{ghost}\033[0m")
-
-        matches = self._slash_matches(buf)
-        file_matches = [] if matches else self._at_file_matches(buf)
-        if matches:
-            sys.stdout.write("\n\033[2m  Tab/→ to complete · Enter to run\033[0m")
-            for idx, (cmd, desc) in enumerate(matches[:8]):
-                if idx == 0:
-                    sys.stdout.write(f"\n  \033[1m{cmd:<11}\033[0m \033[2m— {desc}\033[0m")
-                else:
-                    sys.stdout.write(f"\n  \033[2m{cmd:<11} — {desc}\033[0m")
-        elif file_matches:
-            sys.stdout.write("\n\033[2m  Tab to attach @file\033[0m")
-            for idx, rel in enumerate(file_matches[:6]):
-                if idx == 0:
-                    sys.stdout.write(f"\n  \033[1m@{rel}\033[0m")
-                else:
-                    sys.stdout.write(f"\n  \033[2m@{rel}\033[0m")
-
-        self._last_input_visual_rows = self._input_visual_rows(buf, cursor)
-        cur_lines = buf[:cursor].split("\n")
-        cursor_row_off = sum(max(1, ((2 + len(p)) // w) + 1) for p in cur_lines[:-1])
-        last_seg_abs = 2 + len(cur_lines[-1])
-        cursor_row_off += last_seg_abs // w
-        cursor_col = (last_seg_abs % w) + 1
-        if self._input_anchor_row > 0:
-            target_row = min(self.console.height, self._input_anchor_row + cursor_row_off)
-            sys.stdout.write(f"\033[{target_row};{cursor_col}H\033[?25h")
-        else:
-            sys.stdout.write(f"\r\033[{cursor_col}G\033[?25h")
-        sys.stdout.flush()
+        self.render_prompt_view(buf, cursor)
 
     def _format_spinner_lines(self) -> List[Text]:
         if not self._active_spinners:
@@ -6459,13 +6684,13 @@ class LocalAICLI:
         # Optional lightweight local guard model check (Ollama / configured base_url)
         guard_url = "http://localhost:11434/v1/chat/completions"
         guard_headers = {"Content-Type": "application/json"}
-        if ":" in guard_model and guard_model.split(":", 1)[0].lower() in ("ollama", "llamacpp", "lmstudio"):
+        if ":" in guard_model and guard_model.split(":", 1)[0].lower() in LOCAL_PROVIDERS:
             prov_g, mod_g = guard_model.split(":", 1)
             preset = next((p for p in PROVIDER_PRESETS if p["id"] == prov_g.lower()), None)
             if preset:
                 guard_url = f"{preset['url'].rstrip('/')}/chat/completions"
             guard_model = mod_g.strip()
-        elif self.config.provider in ("ollama", "llamacpp", "lmstudio"):
+        elif self.config.provider in LOCAL_PROVIDERS:
             guard_url = f"{self.config.base_url.rstrip('/')}/chat/completions"
 
         prompt = (
@@ -6684,95 +6909,156 @@ class LocalAICLI:
         route_tag = " [private/proxy]" if proxy else ""
         return f"Fetched content from {u}{route_tag}:\n\n{body}"
 
-    def _render_chat_viewport(self, start_row: int, available_rows: int) -> int:
-        spinner_lines = self._format_spinner_lines()
-        if available_rows <= 0 or (not self.chat_items and not spinner_lines):
-            return start_row
-        width = max(20, self.console.width)
-        chat_budget = max(0, available_rows - len(spinner_lines))
-        rendered_lines: List[Text] = []
-        if chat_budget > 0 and self.chat_items:
-            temp_console = Console(width=width, force_terminal=True, color_system=self.console.color_system)
-            for item in self.chat_items:
-                renderable = (
-                    self._render_tool_activity_entry(item)
-                    if isinstance(item, dict) and item.get("_tool_activity")
-                    else item
-                )
-                with temp_console.capture() as cap:
-                    temp_console.print(renderable)
-                for rl in cap.get().splitlines():
-                    t = Text.from_ansi(rl)
-                    t.truncate(width, overflow="crop")
-                    rendered_lines.append(t)
+    def _prompt_header_signature(self, width: int) -> Tuple[Any, ...]:
+        done_t = sum(1 for t in self.tasks if t.get("status") == "done")
+        return (
+            self.config.theme,
+            self.config.active_mode,
+            self.config.active_name,
+            self.config.provider,
+            self.config.model,
+            self.config.execution_mode,
+            bool(self.config.auto_approve),
+            tuple(self.config.active_skills),
+            len(self.tasks),
+            done_t,
+            len(self.checkpoints),
+            width,
+        )
 
-        total_lines = len(rendered_lines)
-        max_scroll = max(0, total_lines - chat_budget)
-        self.scroll_offset = max(0, min(self.scroll_offset, max_scroll))
+    @staticmethod
+    def _chat_item_snapshot(item: Any) -> Optional[Tuple[Any, ...]]:
+        if isinstance(item, dict) and item.get("_tool_activity"):
+            return (id(item), len(item.get("items", [])), bool(item.get("expanded")))
+        return None
 
-        end_line = total_lines - self.scroll_offset
-        start_line = max(0, end_line - chat_budget)
+    @staticmethod
+    def _normalize_ansi_crlf(text: str) -> str:
+        return text.replace("\r\n", "\n").replace("\n", "\r\n")
 
-        has_top_indicator = start_line > 0 and (end_line - start_line) > 2
-        if has_top_indicator:
-            start_line += 1
-        has_bot_indicator = self.scroll_offset > 0 and (end_line - start_line) > 2
-        if has_bot_indicator:
-            end_line -= 1
+    def _render_header_to_ansi(self, width: int) -> str:
+        temp_console = Console(
+            width=max(20, width),
+            height=max(8, self.console.height),
+            force_terminal=True,
+            color_system=self.console.color_system,
+        )
+        orig_console = self.console
+        try:
+            self.console = temp_console
+            with temp_console.capture() as cap:
+                self.render_header()
+            return self._normalize_ansi_crlf(cap.get())
+        finally:
+            self.console = orig_console
 
-        row = start_row
-        if has_top_indicator:
-            sys.stdout.write(f"\033[{row};1H\033[K")
-            sys.stdout.flush()
-            self.console.print(f"[dim]↑ {start_line} earlier lines above (Wheel / PgUp)[/]", end="")
-            row += 1
+    def _render_item_to_ansi(self, item: Any, width: int) -> str:
+        renderable = (
+            self._render_tool_activity_entry(item)
+            if isinstance(item, dict) and item.get("_tool_activity")
+            else item
+        )
+        temp_console = Console(width=max(20, width), force_terminal=True, color_system=self.console.color_system)
+        with temp_console.capture() as cap:
+            temp_console.print(renderable)
+        return self._normalize_ansi_crlf(cap.get())
 
-        for line in rendered_lines[start_line:end_line]:
-            sys.stdout.write(f"\033[{row};1H\033[K")
-            sys.stdout.flush()
-            self.console.print(line, end="", overflow="crop", no_wrap=True)
-            row += 1
+    def _render_single_line_ansi(self, renderable: Any, width: int) -> str:
+        temp_console = Console(width=max(10, width), force_terminal=True, color_system=self.console.color_system)
+        with temp_console.capture() as cap:
+            temp_console.print(renderable, end="", overflow="crop", no_wrap=True)
+        raw = cap.get().replace("\r\n", "\n")
+        return raw.split("\n", 1)[0]
 
-        if has_bot_indicator:
-            sys.stdout.write(f"\033[{row};1H\033[K")
-            sys.stdout.flush()
-            self.console.print(f"[dim]↓ {self.scroll_offset} lines below (Wheel / PgDn)[/]", end="")
-            row += 1
+    def _wrap_input_for_zone(
+        self, buf: str, cursor: int, row_w: int, max_rows: int
+    ) -> Tuple[List[str], int, int]:
+        cursor = max(0, min(len(buf), cursor))
+        ghost = self._slash_prediction(buf) if cursor == len(buf) else ""
+        logical_lines = buf.split("\n")
+        visual_rows: List[str] = []
+        cursor_row = 0
+        cursor_col = 3
+        abs_idx = 0
 
-        for sp_line in spinner_lines[:available_rows]:
-            sp_line.truncate(width, overflow="crop")
-            sys.stdout.write(f"\033[{row};1H\033[K")
-            sys.stdout.flush()
-            self.console.print(sp_line, end="", overflow="crop", no_wrap=True)
-            row += 1
+        for l_idx, ln in enumerate(logical_lines):
+            pref = "> " if l_idx == 0 else "· "
+            row_chars: List[str] = [pref]
+            cur_w = cell_len(pref)
+            for ch in ln:
+                cw = cell_len(ch)
+                if cur_w + cw > row_w and cur_w > 0:
+                    visual_rows.append("".join(row_chars))
+                    row_chars = []
+                    cur_w = 0
+                if abs_idx == cursor:
+                    cursor_row = len(visual_rows)
+                    cursor_col = cur_w + 1
+                row_chars.append(ch)
+                cur_w += cw
+                abs_idx += 1
+            if abs_idx == cursor:
+                cursor_row = len(visual_rows)
+                cursor_col = cur_w + 1
+            if l_idx == len(logical_lines) - 1 and ghost:
+                rem = max(0, row_w - cur_w)
+                if rem > 0:
+                    g_fit = Text(ghost)
+                    g_fit.truncate(rem, overflow="crop")
+                    if g_fit.plain:
+                        row_chars.append(f"\033[2m{g_fit.plain}\033[0m")
+            visual_rows.append("".join(row_chars))
+            abs_idx += 1
 
-        return row
+        if not visual_rows:
+            visual_rows = ["> "]
+            cursor_row = 0
+            cursor_col = 3
 
-    def render_prompt_view(self, current_input: str = "", cursor: int = 0) -> None:
-        if not current_input and getattr(self, "_live_buf", ""):
-            current_input = self._live_buf
-            cursor = getattr(self, "_live_cursor", len(current_input))
-        sys.stdout.write("\033[H")
-        sys.stdout.flush()
-        self.render_header()
+        if max_rows > 0 and len(visual_rows) > max_rows:
+            win_start = max(0, min(cursor_row - max_rows + 1, len(visual_rows) - max_rows))
+            if cursor_row < win_start:
+                win_start = cursor_row
+            visual_rows = visual_rows[win_start : win_start + max_rows]
+            cursor_row -= win_start
 
-        height = max(12, self.console.height)
+        return visual_rows, cursor_row, cursor_col
+
+    def _build_dynamic_zone(
+        self, current_input: str, cursor: int, width: int, height: int
+    ) -> Tuple[List[str], int, int]:
+        row_w = max(16, width - 1)
+        max_zone_rows = max(4, height - 1)
+
+        # 1. Input rows (bounded so the dynamic zone always fits inside the viewport)
+        max_in_rows = max(1, max_zone_rows - 2)
+        input_lines, in_cur_row, in_cur_col = self._wrap_input_for_zone(
+            current_input, cursor, row_w, max_in_rows
+        )
+        self._last_input_visual_rows = len(input_lines)
+
+        # 2. Autocomplete dropdown rows (fitted within remaining zone budget)
+        ac_budget = max(0, max_zone_rows - 2 - len(input_lines))
+        ac_lines: List[str] = []
         matches = self._slash_matches(current_input)
-        f_matches = [] if matches else self._at_file_matches(current_input)
-        ac_rows = (1 + min(8, len(matches))) if matches else ((1 + min(6, len(f_matches))) if f_matches else 0)
-        in_rows = self._input_visual_rows(current_input, cursor)
-        footer_rows = 2 + in_rows + ac_rows
-        chat_start_row = self._header_row_count() + 1
-        max_chat_rows = max(1, height - (chat_start_row - 1) - footer_rows)
+        file_matches = [] if matches else self._at_file_matches(current_input)
+        if matches and ac_budget >= 2:
+            ac_lines.append(self._render_single_line_ansi(Text("  Tab/→ to complete · Enter to run", style="dim"), row_w))
+            for idx, (cmd, desc) in enumerate(matches[: min(8, ac_budget - 1)]):
+                t = Text("  ")
+                t.append(f"{cmd:<11}", style="bold" if idx == 0 else "dim")
+                t.append(f" — {desc}", style="dim")
+                t.truncate(row_w, overflow="ellipsis")
+                ac_lines.append(self._render_single_line_ansi(t, row_w))
+        elif file_matches and ac_budget >= 2:
+            ac_lines.append(self._render_single_line_ansi(Text("  Tab to attach @file", style="dim"), row_w))
+            for idx, rel in enumerate(file_matches[: min(6, ac_budget - 1)]):
+                t = Text(f"  @{rel}", style="bold" if idx == 0 else "dim")
+                t.truncate(row_w, overflow="ellipsis")
+                ac_lines.append(self._render_single_line_ansi(t, row_w))
 
-        footer_start_row = self._render_chat_viewport(chat_start_row, max_chat_rows)
-
-        sys.stdout.write(f"\033[{footer_start_row};1H\033[K")
-        sys.stdout.flush()
-        self.console.print(Rule(style="dim"), end="")
-
-        sys.stdout.write(f"\033[{footer_start_row + 1};1H\033[K")
-        sys.stdout.flush()
+        # 3. Rule + status line
+        rule_line = self._render_single_line_ansi(Rule(style="dim"), width)
         cwd_short = Path.cwd().name
         git_info = get_git_summary()
         git_seg = f" ({git_info})" if git_info else ""
@@ -6784,22 +7070,125 @@ class LocalAICLI:
             ctx_badge = f"[bold {self.colors['warn']}]ctx:{ctx_pct}% (!)[/]"
         else:
             ctx_badge = f"[dim]ctx:{ctx_pct}%[/]"
-        self.console.print(
-            f"[dim]{cwd_short}{git_seg} | [/]{ctx_badge}[dim] | / commands · @ files · Shift+Enter newline · Esc interrupt[/]",
-            end="",
+        status_text = Text.from_markup(
+            f"[dim]{cwd_short}{git_seg} | [/]{ctx_badge}[dim] | / commands · @ files · Shift+Enter newline · Esc interrupt[/]"
+        )
+        status_text.truncate(row_w, overflow="ellipsis")
+        status_line = self._render_single_line_ansi(status_text, row_w)
+
+        # 4. Spinners and live streaming preview above the divider (capped to viewport)
+        above_budget = max(0, max_zone_rows - (2 + len(input_lines) + len(ac_lines)))
+        sp_rendered: List[str] = []
+        for sp_t in self._format_spinner_lines()[:above_budget]:
+            sp_t.truncate(row_w, overflow="crop")
+            sp_rendered.append(self._render_single_line_ansi(sp_t, row_w))
+
+        stream_rendered: List[str] = []
+        stream_budget = max(0, above_budget - len(sp_rendered))
+        if self._streaming_block is not None and stream_budget > 0:
+            temp_console = Console(width=width, force_terminal=True, color_system=self.console.color_system)
+            with temp_console.capture() as cap:
+                temp_console.print(self._streaming_block)
+            s_raw = cap.get().replace("\r\n", "\n").splitlines()
+            s_clean: List[str] = []
+            for sl in s_raw:
+                t = Text.from_ansi(sl)
+                t.truncate(row_w, overflow="crop")
+                s_clean.append(self._render_single_line_ansi(t, row_w))
+            if len(s_clean) > stream_budget:
+                if stream_budget >= 2:
+                    hidden = len(s_clean) - (stream_budget - 1)
+                    note = Text(
+                        f"… streaming ({hidden} earlier lines; full response commits on completion) …",
+                        style="dim",
+                    )
+                    note.truncate(row_w, overflow="ellipsis")
+                    stream_rendered = [self._render_single_line_ansi(note, row_w)] + s_clean[-(stream_budget - 1):]
+                else:
+                    stream_rendered = s_clean[-1:]
+            else:
+                stream_rendered = s_clean
+
+        zone_lines = stream_rendered + sp_rendered + [rule_line, status_line] + input_lines + ac_lines
+        cursor_row_in_zone = len(stream_rendered) + len(sp_rendered) + 2 + in_cur_row
+        cursor_col_1based = max(1, min(width, in_cur_col))
+        return zone_lines, cursor_row_in_zone, cursor_col_1based
+
+    def _erase_dynamic_zone_seq(self) -> str:
+        if self._zone_total_rows <= 0:
+            return ""
+        up = f"\033[{self._zone_cursor_row}A" if self._zone_cursor_row > 0 else ""
+        return f"{up}\r\033[J"
+
+    def render_prompt_view(self, current_input: str = "", cursor: int = 0, force_full: bool = False) -> None:
+        if self._in_alt_screen:
+            return
+        if not current_input and getattr(self, "_live_buf", ""):
+            current_input = self._live_buf
+            cursor = getattr(self, "_live_cursor", len(current_input))
+
+        width = max(20, self.console.width)
+        height = max(8, self.console.height)
+        header_sig = self._prompt_header_signature(width)
+
+        committed_mutated = (
+            self._committed_chat_count > 0
+            and self._committed_chat_count <= len(self.chat_items)
+            and self._chat_item_snapshot(self.chat_items[self._committed_chat_count - 1]) != self._committed_last_snapshot
+        )
+        needs_full = (
+            force_full
+            or self._prompt_needs_full_redraw
+            or not self._prompt_screen_initialized
+            or width != self._last_prompt_width
+            or header_sig != self._prompt_header_sig
+            or len(self.chat_items) < self._committed_chat_count
+            or committed_mutated
         )
 
-        self._input_anchor_row = footer_start_row + 2
-        self._redraw_input_line(current_input, cursor)
+        zone_lines, cursor_row_in_zone, cursor_col = self._build_dynamic_zone(
+            current_input, cursor, width, height
+        )
+
+        parts: List[str] = ["\033[?2026h\033[?25l"]
+        if needs_full:
+            # Clear visible display + scrollback buffer so everything before Thule stays hidden,
+            # then emit header + all committed chat items into the terminal's native scrollback.
+            parts.append("\033[H\033[2J\033[3J")
+            parts.append(self._render_header_to_ansi(width))
+            for item in self.chat_items:
+                parts.append(self._render_item_to_ansi(item, width))
+            self._committed_chat_count = len(self.chat_items)
+            self._committed_last_snapshot = (
+                self._chat_item_snapshot(self.chat_items[-1]) if self.chat_items else None
+            )
+            self._prompt_header_sig = header_sig
+            self._last_prompt_width = width
+            self._prompt_screen_initialized = True
+            self._prompt_needs_full_redraw = False
+        else:
+            parts.append(self._erase_dynamic_zone_seq())
+            if len(self.chat_items) > self._committed_chat_count:
+                for item in self.chat_items[self._committed_chat_count:]:
+                    parts.append(self._render_item_to_ansi(item, width))
+                self._committed_chat_count = len(self.chat_items)
+                self._committed_last_snapshot = (
+                    self._chat_item_snapshot(self.chat_items[-1]) if self.chat_items else None
+                )
+
+        parts.append("\033[K\r\n".join(zone_lines))
+        parts.append("\033[K\033[J")
+        up = (len(zone_lines) - 1) - cursor_row_in_zone
+        if up > 0:
+            parts.append(f"\033[{up}A")
+        parts.append(f"\033[{cursor_col}G\033[?25h\033[?2026l")
+
+        self._zone_cursor_row = cursor_row_in_zone
+        self._zone_total_rows = len(zone_lines)
+        _write_stdout_all("".join(parts))
 
     def _update_input(self, prev_buf: str, new_buf: str, cursor: int) -> None:
-        prev_ac = len(self._slash_matches(prev_buf)) + len(self._at_file_matches(prev_buf))
-        new_ac = len(self._slash_matches(new_buf)) + len(self._at_file_matches(new_buf))
-        new_in_rows = self._input_visual_rows(new_buf, cursor)
-        if prev_ac != new_ac or new_in_rows != self._last_input_visual_rows:
-            self.render_prompt_view(new_buf, cursor)
-        else:
-            self._redraw_input_line(new_buf, cursor)
+        self.render_prompt_view(new_buf, cursor)
 
 
     def run_prompt_tab(self) -> None:
@@ -6807,8 +7196,7 @@ class LocalAICLI:
         cursor = 0
         hist_idx = len(self.prompt_history)
         saved_draft = ""
-        sys.stdout.write("\033[?1000h\033[?1006h")
-        sys.stdout.flush()
+        self._enter_main_screen()
         self.render_prompt_view(buf, cursor)
 
         while self.active_tab == "prompt":
@@ -6816,16 +7204,9 @@ class LocalAICLI:
             if not key:
                 continue
             if key == "RESIZE":
-                sys.stdout.write("\033[H\033[J")
-                sys.stdout.flush()
-                self.render_prompt_view(buf, cursor)
+                self.render_prompt_view(buf, cursor, force_full=True)
                 continue
             if key.startswith("MOUSE_CLICK:"):
-                parts_m = key.split(":")
-                if len(parts_m) == 4 and parts_m[1] == "0":
-                    act = self._handle_global_mouse_click(int(parts_m[2]), int(parts_m[3]))
-                    if act and act.startswith("TAB:"):
-                        return
                 continue
             prev_buf = buf
             if key == "LEFT":
@@ -6865,23 +7246,11 @@ class LocalAICLI:
                 buf = buf[:cut] + buf[cursor:]
                 cursor = cut
                 self._update_input(prev_buf, buf, cursor)
-            elif key == "WHEEL_UP":
-                self.scroll_offset += 3
-                self.render_prompt_view(buf, cursor)
-            elif key == "WHEEL_DOWN":
-                self.scroll_offset = max(0, self.scroll_offset - 3)
-                self.render_prompt_view(buf, cursor)
-            elif key == "PGUP":
-                self.scroll_offset += max(4, self.console.height // 3)
-                self.render_prompt_view(buf, cursor)
-            elif key == "PGDN":
-                self.scroll_offset = max(0, self.scroll_offset - max(4, self.console.height // 3))
-                self.render_prompt_view(buf, cursor)
+            elif key in ("WHEEL_UP", "WHEEL_DOWN", "PGUP", "PGDN"):
+                # Scrolling is handled natively by the terminal emulator.
+                continue
             elif key == "UP":
-                if buf == "" and self.scroll_offset > 0:
-                    self.scroll_offset += 1
-                    self.render_prompt_view(buf, cursor)
-                elif self.prompt_history and hist_idx > 0:
+                if self.prompt_history and hist_idx > 0:
                     if hist_idx == len(self.prompt_history):
                         saved_draft = buf
                     hist_idx -= 1
@@ -6889,10 +7258,7 @@ class LocalAICLI:
                     cursor = len(buf)
                     self._update_input(prev_buf, buf, cursor)
             elif key == "DOWN":
-                if buf == "" and self.scroll_offset > 0:
-                    self.scroll_offset = max(0, self.scroll_offset - 1)
-                    self.render_prompt_view(buf, cursor)
-                elif hist_idx < len(self.prompt_history):
+                if hist_idx < len(self.prompt_history):
                     hist_idx += 1
                     buf = saved_draft if hist_idx == len(self.prompt_history) else self.prompt_history[hist_idx]
                     cursor = len(buf)
@@ -6940,6 +7306,7 @@ class LocalAICLI:
                 for item in reversed(self.chat_items):
                     if isinstance(item, dict) and item.get("_tool_activity") and any(bool(d) for _, _, d in item.get("items", [])):
                         item["expanded"] = not bool(item.get("expanded"))
+                        self._prompt_needs_full_redraw = True
                         self.render_prompt_view(buf, cursor)
                         break
             elif key == "CTRL_Y":
@@ -7252,50 +7619,49 @@ class LocalAICLI:
         self._ensure_sane_tty()
         idx = 0
         try:
-            while True:
-                self._ensure_sane_tty()
-                sys.stdout.write("\033[H\033[J\033[?25l")
-                sys.stdout.flush()
-                self.render_header()
-                w = self.console.width
-                kind = "MANUAL COMMAND APPROVAL REQUIRED" if force_manual else "PERMISSION REQUESTED"
-                self.console.print(f"\n[bold {self.colors['warn']}]{kind}[/]")
-                self.console.print(f"[bold]{label}[/]\n")
-                for i, opt in enumerate(options):
-                    if i == idx:
-                        self.console.print(universal_gradient_text(f"> {opt}", self.colors, 0, w, bold=True))
-                    else:
-                        self.console.print(f"  {opt}")
-                self.console.print("\n[dim][Up/Down to move · Enter or 'y' to accept · Esc or 'n' to deny][/]")
+            with self._alt_screen_overlay(enable_mouse=False):
+                while True:
+                    self._ensure_sane_tty()
+                    sys.stdout.write("\033[H\033[J\033[?25l")
+                    sys.stdout.flush()
+                    self.render_header()
+                    w = self.console.width
+                    kind = "MANUAL COMMAND APPROVAL REQUIRED" if force_manual else "PERMISSION REQUESTED"
+                    self.console.print(f"\n[bold {self.colors['warn']}]{kind}[/]")
+                    self.console.print(f"[bold]{label}[/]\n")
+                    for i, opt in enumerate(options):
+                        if i == idx:
+                            self.console.print(universal_gradient_text(f"> {opt}", self.colors, 0, w, bold=True))
+                        else:
+                            self.console.print(f"  {opt}")
+                    self.console.print("\n[dim][Up/Down to move · Enter or 'y' to accept · Esc or 'n' to deny][/]")
 
-                key = read_key()
-                if key == "RESIZE":
-                    continue
-                if key == "UP":
-                    idx = (idx - 1) % len(options)
-                elif key == "DOWN":
-                    idx = (idx + 1) % len(options)
-                elif key in ("y", "Y"):
-                    return "once"
-                elif key in ("n", "N", "ESC"):
-                    return "deny"
-                elif key == "ENTER":
-                    if force_manual:
-                        return "once" if idx == 0 else "deny"
-                    if idx == 0:
+                    key = read_key()
+                    if key == "RESIZE":
+                        continue
+                    if key == "UP":
+                        idx = (idx - 1) % len(options)
+                    elif key == "DOWN":
+                        idx = (idx + 1) % len(options)
+                    elif key in ("y", "Y"):
                         return "once"
-                    if idx == 1:
-                        if allow_key not in self.config.always_allow:
-                            self.config.always_allow.append(allow_key)
-                            self.config.save()
-                        return "always"
-                    return "deny"
+                    elif key in ("n", "N", "ESC"):
+                        return "deny"
+                    elif key == "ENTER":
+                        if force_manual:
+                            return "once" if idx == 0 else "deny"
+                        if idx == 0:
+                            return "once"
+                        if idx == 1:
+                            if allow_key not in self.config.always_allow:
+                                self.config.always_allow.append(allow_key)
+                                self.config.save()
+                            return "always"
+                        return "deny"
         finally:
             if hasattr(self, "_active_spinners"):
                 self._active_spinners.extend(saved_spinners)
             self._pause_esc_watcher = False
-            sys.stdout.write("\033[H\033[J")
-            sys.stdout.flush()
             if getattr(self, "active_tab", "") == "prompt" and hasattr(self, "render_prompt_view"):
                 self.render_prompt_view("", 0)
 
@@ -7579,22 +7945,23 @@ class LocalAICLI:
             saved_spinners = list(getattr(self, "_active_spinners", []))
             self._active_spinners.clear()
             try:
-                if options:
-                    menu_opts = options + ["+ Type custom answer..."]
-                    pick = self.select_menu(f"Agent Question: {question}", menu_opts, header_fn=self.render_header)
-                    if 0 <= pick < len(options):
-                        answer = options[pick]
-                    elif pick == len(options):
+                with self._alt_screen_overlay(enable_mouse=True):
+                    if options:
+                        menu_opts = options + ["+ Type custom answer..."]
+                        pick = self.select_menu(f"Agent Question: {question}", menu_opts, header_fn=self.render_header)
+                        if 0 <= pick < len(options):
+                            answer = options[pick]
+                        elif pick == len(options):
+                            self.clear()
+                            self.render_header()
+                            answer = self._prompt_line_field("Answer", "")
+                        else:
+                            answer = "(user dismissed prompt)"
+                    else:
                         self.clear()
                         self.render_header()
+                        self.console.print(f"\n[bold {self.colors['accent']}]Agent Question:[/] {question}\n")
                         answer = self._prompt_line_field("Answer", "")
-                    else:
-                        answer = "(user dismissed prompt)"
-                else:
-                    self.clear()
-                    self.render_header()
-                    self.console.print(f"\n[bold {self.colors['accent']}]Agent Question:[/] {question}\n")
-                    answer = self._prompt_line_field("Answer", "")
             finally:
                 self._active_spinners.extend(saved_spinners)
                 self._pause_esc_watcher = False
@@ -8023,7 +8390,7 @@ class LocalAICLI:
                 )
                 step_prov = (step.provider or "").strip().lower()
                 step_mod = (step.model or "").strip()
-                if ":" in step_mod and step_mod.split(":", 1)[0].lower() in ("ollama", "gemini", "openrouter", "openai", "llamacpp", "lmstudio"):
+                if ":" in step_mod and step_mod.split(":", 1)[0].lower() in KNOWN_PROVIDERS:
                     step_prov, step_mod = step_mod.split(":", 1)[0].lower(), step_mod.split(":", 1)[1].strip()
                 if step_prov or step_mod or step.base_url or step.api_key:
                     agent = AgentDef(
@@ -8121,11 +8488,7 @@ class LocalAICLI:
             entry["tick"] = entry.get("tick", 0) + 1
         self._spinner_rendered_lines = len(self._active_spinners)
         if self.active_tab == "prompt":
-            self._begin_sync_frame()
-            try:
-                self.render_prompt_view("", 0)
-            finally:
-                self._end_sync_frame(restore_cursor=True)
+            self.render_prompt_view("", 0)
 
     async def _spinner_loop(self) -> None:
         try:
@@ -8374,7 +8737,6 @@ class LocalAICLI:
         reasoning_parts: List[str] = []
         tool_map: Dict[int, Dict[str, Any]] = {}
         in_think = False
-        stream_slot_idx: Optional[int] = None
         last_stream_render = 0.0
 
         try:
@@ -8409,7 +8771,7 @@ class LocalAICLI:
                       continue
                   delta = choices[0].get("delta") or {}
 
-                  r_piece = delta.get("reasoning_content") or ""
+                  r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                   if r_piece:
                       reasoning_parts.append(r_piece)
 
@@ -8451,19 +8813,11 @@ class LocalAICLI:
                                       Text.from_markup(f"[{self.colors['grad_start']}]{label}:[/]"),
                                       Markdown(md_text),
                                   )
-                                  if stream_slot_idx is None:
-                                      stream_slot_idx = len(self.chat_items)
-                                      self.chat_items.append(live_block)
-                                  else:
-                                      self.chat_items[stream_slot_idx] = live_block
+                                  self._streaming_block = live_block
                                   now = time.monotonic()
                                   if self.active_tab == "prompt" and (now - last_stream_render) >= 0.05:
                                       last_stream_render = now
-                                      self._begin_sync_frame()
-                                      try:
-                                          self.render_prompt_view(getattr(self, "_live_buf", ""), getattr(self, "_live_cursor", 0))
-                                      finally:
-                                          self._end_sync_frame(restore_cursor=True)
+                                      self.render_prompt_view(getattr(self, "_live_buf", ""), getattr(self, "_live_cursor", 0))
                       if "</think>" in c_piece:
                           in_think = False
 
@@ -8482,8 +8836,7 @@ class LocalAICLI:
                           slot["function"]["arguments"] += fn["arguments"]
 
         finally:
-            if stream_slot_idx is not None and stream_slot_idx < len(self.chat_items):
-                self.chat_items.pop(stream_slot_idx)
+            self._streaming_block = None
             partial_txt = "".join(content_parts).strip()
             if partial_txt:
                 self._last_partial_assistant = partial_txt
@@ -8572,7 +8925,7 @@ class LocalAICLI:
                         await self._stop_thinking_spinner(spinner_id)
 
                     raw = msg.get("content") or ""
-                    reasoning = msg.get("reasoning_content") or ""
+                    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
 
                     for pattern in (r"<think>(.*?)</think>", r"<\|channel>thought(.*?)<channel\|>"):
                         for t in re.findall(pattern, raw, flags=re.DOTALL):
@@ -8600,6 +8953,8 @@ class LocalAICLI:
                         final_assistant_text = clean
                         self.chat_items.append(f"[{self.colors['grad_start']}]{label}:[/]")
                         self.chat_items.append(Markdown(clean))
+                        if self.active_tab == "prompt":
+                            self.render_prompt_view("", 0)
 
                     if not tool_calls:
                         break
@@ -8850,6 +9205,7 @@ class LocalAICLI:
                             else:
                                 self._queued_live_inputs.append(submitted)
                                 self.chat_items.append(f"[dim]queued: {submitted}[/]")
+                                self.render_prompt_view(self._live_buf, self._live_cursor)
                     else:
                         printable = "".join(ch for ch in key if ch.isprintable() or ch == "\n")
                         if printable:
@@ -8885,8 +9241,6 @@ class LocalAICLI:
             except asyncio.CancelledError:
                 for sp in list(self._active_spinners):
                     await self._stop_thinking_spinner(sp["id"])
-                sys.stdout.write("\r\033[K\n")
-                sys.stdout.flush()
 
                 if getattr(self, "_nudge_requested", False):
                     partial = getattr(self, "_last_partial_assistant", "").strip()
@@ -9095,8 +9449,9 @@ class LocalAICLI:
             [
                 "1. Inherit global default provider & model",
                 "2. Ollama (local — e.g. deepseek-r1:7b, qwen2.5-coder:14b)",
-                "3. llama.cpp (local server — http://localhost:8080/v1)",
-                "4. API Endpoint (Gemini / OpenAI / OpenRouter / Custom)",
+                "3. Strata (local MoE engine — http://127.0.0.1:8080/v1)",
+                "4. llama.cpp (local server — http://localhost:8080/v1)",
+                "5. API Endpoint (Gemini / OpenAI / OpenRouter / Custom)",
             ],
             header_fn=self.render_header,
         )
@@ -9110,6 +9465,11 @@ class LocalAICLI:
             model = input("Ollama Model (e.g. deepseek-r1:7b): ").strip()
             key = ""
         elif choice == 2:
+            prov = "strata"
+            url = input("Strata Base URL [http://127.0.0.1:8080/v1]: ").strip() or "http://127.0.0.1:8080/v1"
+            model = input("Strata Model [strata]: ").strip() or "strata"
+            key = ""
+        elif choice == 3:
             prov = "llamacpp"
             url = input("llama.cpp Base URL [http://localhost:8080/v1]: ").strip() or "http://localhost:8080/v1"
             model = input("Model name [local-model]: ").strip() or "local-model"
@@ -10301,6 +10661,7 @@ class LocalAICLI:
                 self.completion_tokens = chosen.get("completion_tokens", 0)
                 self.chat_items.clear()
                 self.scroll_offset = 0
+                self._invalidate_prompt_screen()
                 for m in self.messages:
                     role = m.get("role")
                     content = (m.get("content") or "").strip()
@@ -10330,14 +10691,14 @@ class LocalAICLI:
 
             items: List[Dict[str, Any]] = [
                 {"key": "theme", "label": "Visual Theme", "val": self.config.theme, "default": "default", "desc": f"Cycles color & gradient palettes from {THEMES_DIR}."},
-                {"key": "provider", "label": "Default Provider", "val": self.config.provider, "default": "ollama", "desc": "Backend adapter (ollama, llamacpp, lmstudio, openrouter, gemini, openai)."},
-                {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL (bridged to native /api/chat for Ollama)."},
+                {"key": "provider", "label": "Default Provider", "val": self.config.provider, "default": "ollama", "desc": "Backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
+                {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL (e.g. http://127.0.0.1:8080/v1 for Strata)."},
                 {"key": "model", "label": "Default Model", "val": self.config.model, "default": "qwen3:8b", "desc": "Model identifier sent on requests unless overridden by the active agent."},
-                {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for cloud APIs (leave empty for local Ollama / llama.cpp)."},
+                {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for cloud APIs (leave empty for local Ollama / Strata / llama.cpp)."},
                 {"key": "stream", "label": "Stream Responses", "val": "ON" if self.config.stream else "OFF", "default": "ON", "desc": "Stream tokens live to the terminal viewport as they are generated."},
                 {"key": "auto_approve", "label": "Auto-Approve File Edits", "val": "ON" if self.config.auto_approve else "OFF", "default": "OFF", "desc": "Skip confirmation prompts for edit_file/write_file (shell commands always prompt)."},
                 {"key": "auto_commit", "label": "Git Auto-Commit Edits", "val": "ON" if self.config.auto_commit else "OFF", "default": "OFF", "desc": "Automatically create a local git commit after each approved file edit."},
-                {"key": "thinking_level", "label": "Thinking Level", "val": self.config.thinking_level.upper(), "default": "MEDIUM", "desc": "Reasoning depth sent to Ollama/OpenAI/Anthropic (OFF, LOW, MEDIUM, HIGH)."},
+                {"key": "thinking_level", "label": "Thinking Level", "val": self.config.thinking_level.upper(), "default": "MEDIUM", "desc": "Reasoning depth sent to Ollama/Strata/OpenAI/Anthropic (OFF, LOW, MEDIUM, HIGH)."},
                 {"key": "auto_docs_skills", "label": "AI Docs & Skills Lookup", "val": "ON" if self.config.auto_docs_skills else "OFF", "default": "ON", "desc": "Allow the AI to check back at documentation and Skills/ on demand during tasks."},
                 {"key": "permission_mode", "label": "Permission Mode", "val": self.config.permission_mode.upper(), "default": "ASK", "desc": "Tool approval policy: ASK (prompt), AUTO-EDIT (auto file edits), or YOLO (auto all)."},
                 {"key": "web_search_privacy", "label": "Web Privacy Mode (Opt 1)", "val": "ON (SearXNG/Proxy)" if self.config.web_search_privacy else "OFF (Default Opt 3)", "default": "OFF", "desc": "OFF = Option 3 (Brave/Tavily/DDG + per-profile policy). ON = Option 1 (Remote SearXNG / SOCKS5 proxy + Query Gatekeeper; never uses raw local IP)."},
@@ -10420,9 +10781,15 @@ class LocalAICLI:
                 if k == "theme":
                     self.config.theme = theme_names[(theme_names.index(self.config.theme) + 1) % len(theme_names)]
                 elif k == "provider":
-                    provs = ["ollama", "llamacpp", "lmstudio", "openrouter", "gemini", "openai"]
-                    cur_i = provs.index(self.config.provider) if self.config.provider in provs else 0
-                    self.config.provider = provs[(cur_i + 1) % len(provs)]
+                    provs = list(KNOWN_PROVIDERS)
+                    prev_prov = self.config.provider
+                    cur_i = provs.index(prev_prov) if prev_prov in provs else 0
+                    next_prov = provs[(cur_i + 1) % len(provs)]
+                    prev_preset = next((p for p in PROVIDER_PRESETS if p["id"] == prev_prov), None)
+                    next_preset = next((p for p in PROVIDER_PRESETS if p["id"] == next_prov), None)
+                    self.config.provider = next_prov
+                    if next_preset and (not self.config.base_url or (prev_preset and self.config.base_url.rstrip("/") == prev_preset["url"].rstrip("/"))):
+                        self.config.base_url = next_preset["url"].rstrip("/")
                 elif k == "base_url":
                     val = self._prompt_line_field("Base URL", self.config.base_url)
                     if val:
@@ -10481,6 +10848,8 @@ class LocalAICLI:
                         pass
                 elif k == "mouse_support":
                     self.config.mouse_support = not self.config.mouse_support
+                    if self._in_alt_screen:
+                        _write_stdout_all("\033[?1000h\033[?1006h" if self.config.mouse_support else "\033[?1006l\033[?1000l")
                 elif k == "temperature":
                     val = self._prompt_line_field("Temperature (0.0 - 2.0)", str(self.config.temperature))
                     try:
@@ -10634,31 +11003,43 @@ class LocalAICLI:
         _TUI_ACTIVE = True
         if os.name == "nt":
             _enable_vt_mode_windows()
-        sys.stdout.write("\033[?1049h\033[?2004h\033[?1000h\033[?1006h\033[?25l\033[1;1H")
-        sys.stdout.flush()
+        # Stay on main screen for native terminal scrollback, but hide everything before Thule.
+        _write_stdout_all("\033[?2004h\033[?1006l\033[?1000l")
+        self._hide_pre_thule_scrollback()
         try:
             if not skip_setup:
                 self.run_setup()
             while True:
                 if self.active_tab == "prompt":
+                    self._enter_main_screen()
                     self.run_prompt_tab()
                 elif self.active_tab == "agents":
+                    self._enter_alt_screen(enable_mouse=True)
                     self.run_agents_tab()
                 elif self.active_tab == "mcp":
+                    self._enter_alt_screen(enable_mouse=True)
                     self.run_mcp_tab()
                 elif self.active_tab == "advanced":
+                    self._enter_alt_screen(enable_mouse=True)
                     self.run_advanced_tab()
                 elif self.active_tab == "history":
+                    self._enter_alt_screen(enable_mouse=True)
                     self.run_history_tab()
                 elif self.active_tab == "settings":
+                    self._enter_alt_screen(enable_mouse=True)
                     self.run_settings_tab()
                 elif self.active_tab in PLUGIN_REGISTRY.tabs:
+                    self._enter_alt_screen(enable_mouse=True)
                     self.run_plugin_tab(self.active_tab)
                 else:
                     self.active_tab = "prompt"
         except KeyboardInterrupt:
             pass
         finally:
+            if not self._in_alt_screen and self._zone_total_rows > 0:
+                down = max(0, (self._zone_total_rows - 1) - self._zone_cursor_row)
+                down_seq = f"\033[{down}B" if down > 0 else ""
+                _write_stdout_all(f"{down_seq}\r\n")
             _restore_terminal_state()
             print("Exited Thule Local AI CLI.")
 
@@ -10723,7 +11104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--changelog", action="store_true", help="Print the Thule changelog and exit")
     p.add_argument("-p", "--prompt", help="Run a one-shot headless prompt without launching the TUI")
     p.add_argument("--doctor", action="store_true", help="Run environment, endpoint, and plugin diagnostics")
-    p.add_argument("--provider", help="Override provider (ollama, llamacpp, lmstudio, openrouter, gemini, openai)")
+    p.add_argument("--provider", help="Override provider (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)")
     p.add_argument("--base-url", dest="base_url", help="Override OpenAI-compatible base URL")
     p.add_argument("--model", help="Override model identifier")
     p.add_argument("--agent", help="Activate a specific agent by name")

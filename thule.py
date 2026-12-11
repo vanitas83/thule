@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 
 import argparse
 import atexit
@@ -3095,6 +3095,8 @@ def apply_thinking_payload(provider: str, model: str, level: str, payload: Dict[
             payload["chat_template_kwargs"] = ctk
         else:
             payload["reasoning_effort"] = lvl
+            min_tok = {"low": 4096, "medium": 8192, "high": 16384}[lvl]
+            payload["max_tokens"] = max(int(payload.get("max_tokens", 4096) or 4096), min_tok)
     elif prov == "anthropic":
         if lvl == "off":
             payload.pop("thinking", None)
@@ -7923,10 +7925,14 @@ class LocalAICLI:
             append_history({"time": ts, "agent": agent_label, "status": status, "cmd": f"web_fetch [{route_lbl}] {url}", "out": tool_result[:500]})
             return tool_result
         if fn_name == "read_file":
-            rel = args.get("path", "")
+            rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
+            if not rel:
+                return "Error: read_file requires a non-empty 'path' argument."
             fp, _allowed_ws = self._resolve_workspace_path(rel, "read")
             if not _allowed_ws:
-                return f"Blocked: user denied edit outside workspace ({rel})."
+                return f"Blocked: user denied read outside workspace ({rel})."
+            if fp.is_dir():
+                return f"Error: '{rel}' is a directory ({fp}). Use list_files to inspect directories or specify a file path."
             if not fp.is_file():
                 return f"File not found: {rel}"
             lines = fp.read_text(errors="replace").splitlines()
@@ -7971,13 +7977,17 @@ class LocalAICLI:
             return f"User answered: {answer}"
 
         if fn_name == "fuzzy_edit_file":
-            rel = args.get("path", "")
+            rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
             target_blk = args.get("target", "")
             replacement_blk = args.get("replacement", "")
             threshold = float(args.get("threshold") or 0.78)
+            if not rel:
+                return "Error: fuzzy_edit_file requires a non-empty 'path' argument."
             fp, _allowed_ws = self._resolve_workspace_path(rel, "write")
             if not _allowed_ws:
                 return f"Blocked: user denied write outside workspace ({rel})."
+            if fp.is_dir():
+                return f"Error: '{rel}' is a directory ({fp}), not a file."
             if not fp.is_file():
                 return f"File not found: {rel}"
             current = fp.read_text(errors="replace")
@@ -8019,12 +8029,16 @@ class LocalAICLI:
             return f"Successfully fuzzy-edited {rel} ({match_note})."
 
         if fn_name == "edit_file":
-            rel = args.get("path", "")
+            rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
             old_text = args.get("old_text", "")
             new_text = args.get("new_text", "")
+            if not rel:
+                return "Error: edit_file requires a non-empty 'path' argument."
             fp, _allowed_ws = self._resolve_workspace_path(rel, "write")
             if not _allowed_ws:
                 return f"Blocked: user denied write outside workspace ({rel})."
+            if fp.is_dir():
+                return f"Error: '{rel}' is a directory ({fp}), not a file."
             if not fp.is_file():
                 return f"File not found: {rel}"
             current = fp.read_text(errors="replace")
@@ -8048,11 +8062,23 @@ class LocalAICLI:
             return f"Successfully edited {rel}."
 
         if fn_name == "write_file":
-            rel = args.get("path", "")
+            rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
             content = args.get("content", "")
+            if not isinstance(content, str):
+                content = str(content)
+            if not rel or rel in (".", "./", "/"):
+                return (
+                    "Error: write_file requires a valid file 'path' (e.g. 'index.html'), not an empty path or directory. "
+                    "Retry with a specific filename."
+                )
             fp, _allowed_ws = self._resolve_workspace_path(rel, "write")
             if not _allowed_ws:
                 return f"Blocked: user denied write outside workspace ({rel})."
+            if fp.is_dir():
+                return (
+                    f"Error: '{rel}' resolves to a directory ({fp}), not a file. "
+                    f"Specify a file path inside it (e.g. '{rel.rstrip('/')}/index.html')."
+                )
             old = fp.read_text(errors="replace") if fp.is_file() else ""
             diff_str = format_unified_diff(old, content, rel)
 
@@ -8736,6 +8762,7 @@ class LocalAICLI:
         content_parts: List[str] = []
         reasoning_parts: List[str] = []
         tool_map: Dict[int, Dict[str, Any]] = {}
+        finish_reason: Optional[str] = None
         in_think = False
         last_stream_render = 0.0
 
@@ -8769,6 +8796,8 @@ class LocalAICLI:
                   choices = chunk.get("choices") or []
                   if not choices:
                       continue
+                  if choices[0].get("finish_reason"):
+                      finish_reason = choices[0].get("finish_reason")
                   delta = choices[0].get("delta") or {}
 
                   r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
@@ -8831,9 +8860,15 @@ class LocalAICLI:
                           slot["id"] = tc["id"]
                       fn = tc.get("function") or {}
                       if fn.get("name"):
-                          slot["function"]["name"] += fn["name"]
-                      if fn.get("arguments"):
-                          slot["function"]["arguments"] += fn["arguments"]
+                          fname_piece = str(fn["name"])
+                          if slot["function"]["name"] != fname_piece:
+                              slot["function"]["name"] += fname_piece
+                      if fn.get("arguments") is not None and fn.get("arguments") != "":
+                          farg_piece = fn["arguments"]
+                          if isinstance(farg_piece, dict):
+                              slot["function"]["arguments"] = json.dumps(farg_piece)
+                          else:
+                              slot["function"]["arguments"] += str(farg_piece)
 
         finally:
             self._streaming_block = None
@@ -8849,6 +8884,8 @@ class LocalAICLI:
             msg["reasoning_content"] = "".join(reasoning_parts)
         if tool_map:
             msg["tool_calls"] = [tool_map[k] for k in sorted(tool_map.keys())]
+        if finish_reason:
+            msg["_finish_reason"] = finish_reason
         return msg
 
     async def run_single_agent(
@@ -8920,10 +8957,13 @@ class LocalAICLI:
                             usage = data.get("usage", {})
                             self.prompt_tokens += usage.get("prompt_tokens", 0)
                             self.completion_tokens += usage.get("completion_tokens", 0)
-                            msg = data["choices"][0]["message"]
+                            msg = dict(data["choices"][0]["message"])
+                            if data["choices"][0].get("finish_reason"):
+                                msg["_finish_reason"] = data["choices"][0]["finish_reason"]
                     finally:
                         await self._stop_thinking_spinner(spinner_id)
 
+                    finish_reason = msg.pop("_finish_reason", None)
                     raw = msg.get("content") or ""
                     reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
 
@@ -8964,37 +9004,69 @@ class LocalAICLI:
                         fn = tc.get("function", {})
                         fn_name = fn.get("name", "")
                         raw_fn_args = fn.get("arguments", "{}")
+                        parse_err: Optional[str] = None
                         if isinstance(raw_fn_args, dict):
                             args = raw_fn_args
                         else:
                             try:
-                                args = json.loads(raw_fn_args or "{}")
-                            except json.JSONDecodeError:
+                                parsed_obj = json.loads(raw_fn_args or "{}")
+                                if isinstance(parsed_obj, dict):
+                                    args = parsed_obj
+                                else:
+                                    args = {}
+                                    parse_err = f"Expected JSON object for {fn_name} arguments, got {type(parsed_obj).__name__}."
+                            except json.JSONDecodeError as je:
                                 args = {}
-                        parsed_calls.append((tc, fn_name, args))
+                                if finish_reason == "length":
+                                    parse_err = (
+                                        f"Tool call '{fn_name}' arguments were truncated at max_tokens ({payload.get('max_tokens')}) "
+                                        f"producing invalid JSON ({je}). Split the output into smaller files/edits or write a more concise version."
+                                    )
+                                else:
+                                    parse_err = (
+                                        f"Invalid JSON in tool call '{fn_name}' arguments ({je}). "
+                                        "Retry the tool call with valid, properly escaped JSON."
+                                    )
+                        parsed_calls.append((tc, fn_name, args, parse_err))
+
+                    async def _exec_one_tool(fn_n: str, fn_a: Dict[str, Any], p_err: Optional[str]) -> str:
+                        if p_err:
+                            self.chat_items.append(f"[{self.colors['warn']}]⚠ {p_err}[/]")
+                            if self.active_tab == "prompt":
+                                self.render_prompt_view("", 0)
+                            return f"Error: {p_err}"
+                        try:
+                            if fn_n in ("create_agent", "create_workflow", "create_theme", "create_plugin"):
+                                asset_k = fn_n.replace("create_", "")
+                                g_sid = self._start_thinking_spinner(label=asset_k, verb="Generating")
+                                try:
+                                    return await self.run_tool_call(fn_n, fn_a, label)
+                                finally:
+                                    await self._stop_thinking_spinner(g_sid)
+                            return await self.run_tool_call(fn_n, fn_a, label)
+                        except (asyncio.CancelledError, KeyboardInterrupt):
+                            raise
+                        except Exception as tool_exc:
+                            msg_t = f"Tool error ({fn_n}): {tool_exc}"
+                            self.chat_items.append(f"[{self.colors['err']}]{msg_t}[/]")
+                            if self.active_tab == "prompt":
+                                self.render_prompt_view("", 0)
+                            return msg_t
 
                     can_parallel = len(parsed_calls) > 1 and all(
-                        fn_name in ("delegate_subagent", "read_file", "search_files", "list_files")
-                        for _, fn_name, _ in parsed_calls
+                        fn_name in ("delegate_subagent", "read_file", "search_files", "list_files") and not p_err
+                        for _, fn_name, _, p_err in parsed_calls
                     )
                     if can_parallel:
                         outputs = await asyncio.gather(
-                            *(self.run_tool_call(fn_name, args, label) for _, fn_name, args in parsed_calls)
+                            *(_exec_one_tool(fn_name, args, p_err) for _, fn_name, args, p_err in parsed_calls)
                         )
                     else:
                         outputs = []
-                        for _, fn_name, args in parsed_calls:
-                            if fn_name in ("create_agent", "create_workflow", "create_theme", "create_plugin"):
-                                asset_k = fn_name.replace("create_", "")
-                                g_sid = self._start_thinking_spinner(label=asset_k, verb="Generating")
-                                try:
-                                    outputs.append(await self.run_tool_call(fn_name, args, label))
-                                finally:
-                                    await self._stop_thinking_spinner(g_sid)
-                            else:
-                                outputs.append(await self.run_tool_call(fn_name, args, label))
+                        for _, fn_name, args, p_err in parsed_calls:
+                            outputs.append(await _exec_one_tool(fn_name, args, p_err))
 
-                    for (tc, _, _), tool_output in zip(parsed_calls, outputs):
+                    for (tc, _, _, _), tool_output in zip(parsed_calls, outputs):
                         convo.append(
                             {
                                 "role": "tool",

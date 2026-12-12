@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.0.9"
+__version__ = "1.1.0"
 
 import argparse
 import atexit
@@ -1843,12 +1843,14 @@ class PluginSettingSpec:
     plugin: str
     key: str
     label: str
-    setting_type: str = "str"  # "bool" | "select" | "str" | "secret" | "int" | "float"
+    setting_type: str = "str"  # "bool" | "select" | "model" | "str" | "secret" | "int" | "float"
     default: Any = ""
     description: str = ""
     options: List[str] = field(default_factory=list)
     min_val: Optional[float] = None
     max_val: Optional[float] = None
+    base_url_key: str = ""
+    api_key_key: str = ""
 
 
 @dataclass
@@ -2075,6 +2077,8 @@ class PluginAPI:
         options: Optional[List[str]] = None,
         min_val: Optional[float] = None,
         max_val: Optional[float] = None,
+        base_url_key: str = "",
+        api_key_key: str = "",
     ) -> None:
         clean_key = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(key)).strip("_")
         if not clean_key:
@@ -2096,6 +2100,8 @@ class PluginAPI:
             options=list(options or []),
             min_val=min_val,
             max_val=max_val,
+            base_url_key=str(base_url_key or ""),
+            api_key_key=str(api_key_key or ""),
         )
         plist = self._registry.settings.setdefault(self.plugin_name, [])
         for i, existing in enumerate(plist):
@@ -2118,6 +2124,8 @@ class PluginAPI:
                 options=list(item.get("options") or []),
                 min_val=item.get("min_val"),
                 max_val=item.get("max_val"),
+                base_url_key=str(item.get("base_url_key") or ""),
+                api_key_key=str(item.get("api_key_key") or ""),
             )
 
     def get_config(self, key: str, default: Any = None) -> Any:
@@ -2212,6 +2220,127 @@ class PluginAPI:
                 except Exception:
                     pass
 
+    def start_spinner(
+        self,
+        verb: str = "Working",
+        label: str = "",
+        *,
+        progress: Optional[float] = None,
+        progress_detail: str = "",
+    ) -> Optional[int]:
+        """Start an animated braille loading indicator (with optional progress bar 0.0..1.0)."""
+        cli = self._registry._cli
+        if cli is not None and hasattr(cli, "_start_thinking_spinner"):
+            try:
+                return cli._start_thinking_spinner(
+                    label=label,
+                    verb=verb,
+                    progress=progress,
+                    progress_detail=progress_detail,
+                )
+            except Exception:
+                return None
+        return None
+
+    def update_spinner(
+        self,
+        spinner_id: Optional[int],
+        *,
+        verb: Optional[str] = None,
+        label: Optional[str] = None,
+        progress: Optional[float] = None,
+        progress_detail: Optional[str] = None,
+    ) -> None:
+        """Update verb, label, and/or progress bar (0.0..1.0) on an active spinner."""
+        cli = self._registry._cli
+        if spinner_id is not None and cli is not None and hasattr(cli, "_update_thinking_spinner"):
+            try:
+                cli._update_thinking_spinner(
+                    spinner_id,
+                    label=label,
+                    verb=verb,
+                    progress=progress,
+                    progress_detail=progress_detail,
+                )
+            except Exception:
+                pass
+
+    async def stop_spinner(self, spinner_id: Optional[int]) -> None:
+        """Stop and clear an active loading spinner."""
+        cli = self._registry._cli
+        if spinner_id is not None and cli is not None and hasattr(cli, "_stop_thinking_spinner"):
+            try:
+                await cli._stop_thinking_spinner(spinner_id)
+            except Exception:
+                pass
+
+    def spinner(
+        self,
+        verb: str = "Working",
+        label: str = "",
+        *,
+        progress: Optional[float] = None,
+        progress_detail: str = "",
+    ) -> Any:
+        """Async context manager yielding a live loading/progress handle with `.update(...)`."""
+        api_ref = self
+
+        class _PluginSpinnerCtx:
+            def __init__(self) -> None:
+                self.sid: Optional[int] = None
+
+            async def __aenter__(self) -> "_PluginSpinnerCtx":
+                self.sid = api_ref.start_spinner(
+                    verb=verb,
+                    label=label,
+                    progress=progress,
+                    progress_detail=progress_detail,
+                )
+                return self
+
+            def update(
+                self,
+                *,
+                verb: Optional[str] = None,
+                label: Optional[str] = None,
+                progress: Optional[float] = None,
+                progress_detail: Optional[str] = None,
+            ) -> None:
+                api_ref.update_spinner(
+                    self.sid,
+                    verb=verb,
+                    label=label,
+                    progress=progress,
+                    progress_detail=progress_detail,
+                )
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                await api_ref.stop_spinner(self.sid)
+                self.sid = None
+
+        return _PluginSpinnerCtx()
+
+    def pick_model(
+        self,
+        title: str,
+        current_value: str = "",
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        allow_inherit: bool = True,
+    ) -> Optional[str]:
+        """Open Thule's interactive models list picker and return the selected model (or None if cancelled)."""
+        cli = self._registry._cli
+        if cli is not None and hasattr(cli, "pick_model_from_list"):
+            return cli.pick_model_from_list(
+                title=title,
+                current_value=current_value,
+                custom_base_url=base_url,
+                custom_api_key=api_key,
+                allow_inherit=allow_inherit,
+            )
+        return None
+
     async def call_llm(
         self,
         messages: List[Dict[str, Any]],
@@ -2224,12 +2353,42 @@ class PluginAPI:
         max_tokens: int = 4096,
         timeout: float = 120.0,
     ) -> str:
-        """Async helper allowing plugins to call an LLM or Vision model via Thule's endpoint or custom overrides."""
+        """Async helper allowing plugins to call an LLM or Vision model via Thule's endpoint or custom overrides.
+        Supports 'provider:model' specs (e.g. 'ollama:qwen2.5:1.5b', 'strata:qwen4-35b', 'gemini:gemini-2.5-flash').
+        """
         ep = self.get_endpoint_config()
-        eff_provider = (provider or ep["provider"] or "openai").strip().lower()
-        eff_base = (base_url or ep["base_url"] or "http://localhost:11434/v1").strip().rstrip("/")
-        eff_key = api_key if api_key is not None and api_key != "" else ep["api_key"]
-        eff_model = (model or ep["model"] or "").strip()
+        raw_model = (model or ep["model"] or "").strip()
+        eff_provider = (provider or "").strip().lower()
+        eff_base = (base_url or "").strip().rstrip("/")
+        eff_key = api_key if api_key is not None and api_key != "" else ""
+
+        # Resolve 'provider:model' spec automatically if present
+        if ":" in raw_model and raw_model.split(":", 1)[0].lower() in KNOWN_PROVIDERS:
+            spec_prov, spec_mod = raw_model.split(":", 1)[0].lower(), raw_model.split(":", 1)[1].strip()
+            raw_model = spec_mod
+            if not eff_provider:
+                eff_provider = spec_prov
+            if not eff_base:
+                preset = next((p for p in PROVIDER_PRESETS if p["id"] == spec_prov), None)
+                if preset:
+                    eff_base = preset["url"].rstrip("/")
+            if not eff_key:
+                preset = next((p for p in PROVIDER_PRESETS if p["id"] == spec_prov), None)
+                env_k = preset.get("env_key", "") if preset else ""
+                if env_k and os.environ.get(env_k):
+                    eff_key = os.environ[env_k]
+                elif spec_prov == (ep["provider"] or "").lower():
+                    eff_key = ep["api_key"]
+                elif spec_prov in LOCAL_PROVIDERS:
+                    eff_key = ""
+
+        if not eff_provider:
+            eff_provider = (ep["provider"] or "openai").strip().lower()
+        if not eff_base:
+            eff_base = (ep["base_url"] or "http://localhost:11434/v1").strip().rstrip("/")
+        if not eff_key and eff_provider not in LOCAL_PROVIDERS:
+            eff_key = ep["api_key"]
+        eff_model = raw_model
 
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if eff_key:
@@ -3991,17 +4150,25 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "manage_tasks",
-            "description": "Create or update structured task items for tracking multi-step work.",
+            "description": (
+                "Display and update a live multi-step checklist in the UI whenever a request requires 3 or more "
+                "distinct steps. Send the full ordered list of concise imperative steps (2-6 words each): mark "
+                "active step(s) 'in_progress', remaining 'pending', finished 'done' (or 'skipped'/'failed')."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
+                        "description": "Full ordered list of steps.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "title": {"type": "string"},
-                                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]},
+                                "title": {"type": "string", "description": "Short imperative step title (2-6 words)."},
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "done", "skipped", "failed"],
+                                },
                             },
                             "required": ["title", "status"],
                         },
@@ -4390,6 +4557,8 @@ class LocalAICLI:
         self._spinner_seq = 0
         self._spinner_rendered_lines = 0
         self.tasks: List[Dict[str, str]] = []
+        self._step_activity: str = ""
+        self._tasks_finalized: bool = False
         self.checkpoints: List[Dict[str, Any]] = []
         self.redo_stack: List[Dict[str, Any]] = []
         self._input_anchor_row = 0
@@ -6253,6 +6422,101 @@ class LocalAICLI:
         self.config.save()
         return f"{self.config.provider}:{self.config.model}"
 
+    def pick_model_from_list(
+        self,
+        title: str,
+        current_value: str = "",
+        custom_base_url: str = "",
+        custom_api_key: str = "",
+        allow_inherit: bool = True,
+    ) -> Optional[str]:
+        """Interactive model list picker (matching /models) for plugins and settings.
+        Returns chosen 'provider:model' / model string, '' for inherit, or None if cancelled."""
+        entries: List[Tuple[str, str]] = []
+        cur_val = (current_value or "").strip()
+
+        def _is_cur(spec_val: str, bare_mod: str) -> bool:
+            return bool(cur_val) and (cur_val == spec_val or cur_val == bare_mod)
+
+        # 0. Optional custom base URL configured on the plugin
+        c_url = (custom_base_url or "").strip().rstrip("/")
+        if c_url:
+            _, c_mods, _ = self._fetch_models_for(c_url, custom_api_key or "")
+            for m in c_mods:
+                cur_tag = " (current)" if _is_cur(m, m) else ""
+                if not any(sv == m for sv, _ in entries):
+                    entries.append((m, f"[custom] {m}{cur_tag}"))
+
+        # 1. Local Ollama models
+        _, local_mods, _ = self._fetch_models_for("http://localhost:11434/v1", "")
+        for m in local_mods:
+            spec = f"ollama:{m}"
+            cur_tag = " (current)" if _is_cur(spec, m) else ""
+            if not any(sv == spec for sv, _ in entries):
+                entries.append((spec, f"[ollama] {m}{cur_tag}"))
+
+        # 2. Local Strata models (auto-detected on port 8080 if running Strata)
+        ok_st, st_mods, st_msg = self._fetch_models_for("http://127.0.0.1:8080/v1", "")
+        if ok_st and "Strata" in st_msg:
+            for m in st_mods:
+                spec = f"strata:{m}"
+                cur_tag = " (current)" if _is_cur(spec, m) else ""
+                if not any(sv == spec for sv, _ in entries):
+                    entries.append((spec, f"[strata] {m}{cur_tag}"))
+
+        # 3. Currently configured endpoint if not already covered
+        cur_url_norm = self.config.base_url.rstrip("/")
+        if cur_url_norm not in ("http://localhost:11434/v1", "http://127.0.0.1:8080/v1") or (
+            cur_url_norm == "http://127.0.0.1:8080/v1" and not (ok_st and "Strata" in st_msg)
+        ):
+            _, cur_mods, _ = self._fetch_models_for(self.config.base_url, self.config.api_key)
+            for m in cur_mods:
+                spec = f"{self.config.provider}:{m}"
+                cur_tag = " (current)" if _is_cur(spec, m) else ""
+                if not any(sv == spec for sv, _ in entries):
+                    entries.append((spec, f"[{self.config.provider}] {m}{cur_tag}"))
+
+        # 4. Gemini API models
+        gem_key = (self.config.api_key if self.config.provider == "gemini" else "") or os.environ.get("GEMINI_API_KEY", "")
+        gem_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        gem_mods: List[str] = []
+        if gem_key:
+            _, fetched_gem, _ = self._fetch_models_for(gem_url, gem_key)
+            gem_mods = [m.removeprefix("models/") for m in fetched_gem if "embedding" not in m]
+        for fallback_gm in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+            if fallback_gm not in gem_mods:
+                gem_mods.append(fallback_gm)
+        for gm in gem_mods:
+            spec = f"gemini:{gm}"
+            if not any(sv == spec for sv, _ in entries):
+                cur_tag = " (current)" if _is_cur(spec, gm) else ""
+                entries.append((spec, f"[gemini] {gm}{cur_tag}"))
+
+        options: List[str] = []
+        option_values: List[Optional[str]] = []
+        if allow_inherit:
+            inh_tag = " (current)" if not cur_val else ""
+            options.append(f"(inherit active model: {self.config.provider}:{self.config.model}){inh_tag}")
+            option_values.append("")
+        for sv, lbl in entries:
+            options.append(lbl)
+            option_values.append(sv)
+        options.append("+ Enter custom model name manually...")
+        option_values.append(None)
+
+        sel_idx = self.select_menu(title, options, header_fn=self.render_header)
+        if sel_idx < 0:
+            return None
+        chosen = option_values[sel_idx]
+        if chosen is None:
+            typed = self._prompt_line_field(title, cur_val)
+            return typed.strip()
+        if chosen.startswith("gemini:") and not gem_key:
+            entered_key = self._prompt_line_field("GEMINI_API_KEY (optional, Esc to skip)", "", mask=True)
+            if entered_key:
+                os.environ["GEMINI_API_KEY"] = entered_key
+        return chosen
+
     @_with_alt_screen_overlay(enable_mouse=True)
     def switch_model_picker(self) -> None:
         entries: List[tuple[str, str]] = []
@@ -7485,12 +7749,7 @@ class LocalAICLI:
             if not self.tasks:
                 self.chat_items.append("[dim]No active tasks tracked yet.[/]")
             else:
-                lines = ["[bold]Agent Task Checklist[/]"]
-                for t in self.tasks:
-                    st = t.get("status", "pending")
-                    box = "[x]" if st == "done" else ("[~]" if st == "in_progress" else "[ ]")
-                    lines.append(f"  {box} {t.get('title', '')}")
-                self.chat_items.append("\n".join(lines))
+                self.chat_items.append(Group(*self._format_step_checklist_lines(final=True)))
             return True
         if cmd == "/hooks":
             hk = load_hooks()
@@ -7872,26 +8131,151 @@ class LocalAICLI:
     def _redraw_input_line(self, buf: str, cursor: int) -> None:
         self.render_prompt_view(buf, cursor)
 
-    def _format_spinner_lines(self) -> List[Text]:
+    def _format_spinner_lines(self, hide_plain_thinking: bool = False) -> List[Text]:
         if not self._active_spinners:
             return []
         frames = ["⠟", "⠯", "⠷", "⠾", "⠽", "⠻"]
         dots = [".", "..", "..."]
-        accent = self.colors.get("accent", DEFAULT_THEME["accent"])
+        c = self.colors
+        accent = c.get("accent", DEFAULT_THEME["accent"])
         multi = len(self._active_spinners) > 1
         out: List[Text] = []
         for entry in self._active_spinners:
+            verb = entry.get("verb") or "Thinking"
+            prog = entry.get("progress")
+            if hide_plain_thinking and prog is None and verb == "Thinking":
+                continue
             tick = entry["tick"]
             frame = frames[tick % len(frames)]
             dot = dots[(tick // 2) % len(dots)]
-            verb = entry.get("verb") or "Thinking"
-            t = Text()
+            t = Text(no_wrap=True)
             t.append(frame, style=f"bold {accent}")
-            t.append(f" {verb}{dot}")
-            if entry.get("label") and (multi or verb != "Thinking"):
-                t.append(f" ({entry['label']})", style="dim")
+            if prog is not None:
+                pct = max(0.0, min(1.0, float(prog)))
+                bar_w = 20
+                filled = int(round(pct * bar_w))
+                empty = bar_w - filled
+                pct_int = int(round(pct * 100))
+                t.append(f" {verb}  [", style="")
+                if filled > 0:
+                    t.append_text(universal_gradient_text("█" * filled, c, 0, bar_w, bold=False))
+                if empty > 0:
+                    t.append("░" * empty, style="dim")
+                t.append(f"] {pct_int:>3}%", style=f"bold {c.get('grad_end', accent)}")
+                detail = entry.get("progress_detail") or entry.get("label") or ""
+                if detail:
+                    t.append(f"  ({detail})", style="dim")
+            else:
+                t.append(f" {verb}{dot}")
+                if entry.get("label") and (multi or verb != "Thinking"):
+                    t.append(f" ({entry['label']})", style="dim")
             out.append(t)
         return out
+
+    @staticmethod
+    def _describe_tool_activity(fn_name: str, args: Dict[str, Any]) -> str:
+        p = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
+        p_name = Path(p).name if p else ""
+        if fn_name == "read_file":
+            return f"Reading {p_name}..." if p_name else "Reading file..."
+        if fn_name in ("edit_file", "fuzzy_edit_file"):
+            return f"Editing {p_name}..." if p_name else "Editing file..."
+        if fn_name == "write_file":
+            return f"Writing {p_name}..." if p_name else "Writing file..."
+        if fn_name == "search_files":
+            return "Searching files..."
+        if fn_name == "list_files":
+            return "Listing files..."
+        if fn_name == "run_shell_command":
+            return "Running command..."
+        if fn_name == "web_search":
+            return "Searching web..."
+        if fn_name == "web_fetch":
+            return "Fetching web page..."
+        if fn_name == "delegate_subagent":
+            return f"Running @{args.get('agent_name', 'subagent')}..."
+        if fn_name == "create_artifact":
+            return "Writing artifact..."
+        if fn_name == "manage_tasks":
+            return ""
+        return f"Running {fn_name}..."
+
+    def _format_step_checklist_lines(self, max_width: int = 120, final: bool = False) -> List[Text]:
+        """Render multi-step checklist in Antigravity style:
+        ⣿ 0/4 steps · Reading file...
+         └  ● Add live model picker setting type
+            ○ Wire BookRip models list and handoff
+            ○ Create text translate plugin
+            ○ Update docs and run end-to-end tests
+        """
+        if not self.tasks:
+            return []
+        c = self.colors
+        total = len(self.tasks)
+        done_c = sum(1 for t in self.tasks if t.get("status") == "done")
+        all_done = all(t.get("status") in ("done", "skipped", "failed") for t in self.tasks)
+        has_failed = any(t.get("status") == "failed" for t in self.tasks)
+
+        frames = ["⣿", "⠟", "⠯", "⠷", "⠾", "⠽", "⠻"]
+        tick = self._active_spinners[0]["tick"] if self._active_spinners else int(time.time() * 8)
+        lead_glyph = (
+            ("✗" if has_failed else "✓")
+            if (final or all_done)
+            else frames[tick % len(frames)]
+        )
+        lead_style = (
+            f"bold {c['err']}" if (final or all_done) and has_failed
+            else (f"bold {c['ok']}" if (final or all_done) else "dim")
+        )
+
+        activity = ""
+        if final or all_done:
+            activity = "Failed" if has_failed else "Done"
+        else:
+            if self._step_activity:
+                activity = self._step_activity
+            elif self._active_spinners:
+                v = self._active_spinners[0].get("verb") or "Thinking"
+                activity = v if v.endswith("...") else f"{v}..."
+            else:
+                activity = "Working..."
+
+        hdr = Text(no_wrap=True)
+        hdr.append(f"{lead_glyph}  ", style=lead_style)
+        hdr.append(f"{done_c}/{total} steps", style="dim")
+        if activity:
+            hdr.append(f" · {activity}", style="dim")
+        hdr.truncate(max_width, overflow="ellipsis")
+
+        lines: List[Text] = [hdr]
+        for idx, t in enumerate(self.tasks):
+            st = str(t.get("status") or "pending").lower()
+            title = str(t.get("title") or "").strip()
+            row = Text(no_wrap=True)
+            if idx == 0:
+                row.append(" └  ", style="dim")
+            else:
+                row.append("    ", style="dim")
+
+            if st == "in_progress":
+                row.append("● ", style=f"bold {c['warn']}")
+                row.append(title, style=c["warn"])
+            elif st == "done":
+                row.append("✓ ", style=f"bold {c['ok']}")
+                row.append(title, style="dim")
+            elif st == "failed":
+                row.append("✗ ", style=f"bold {c['err']}")
+                row.append(title, style=c["err"])
+            elif st == "skipped":
+                row.append("– ", style="dim")
+                row.append(title, style="dim")
+            else:
+                row.append("○ ", style="dim")
+                row.append(title, style="")
+
+            row.truncate(max_width, overflow="ellipsis")
+            lines.append(row)
+        return lines
 
 
     def _format_tool_indicator(
@@ -8561,10 +8945,22 @@ class LocalAICLI:
         status_text.truncate(row_w, overflow="ellipsis")
         status_line = self._render_single_line_ansi(status_text, row_w)
 
-        # 4. Spinners and live streaming preview above the divider (capped to viewport)
+        # 4. Live multi-step checklist, spinners/progress bars, and streaming preview above divider
         above_budget = max(0, max_zone_rows - (2 + len(input_lines) + len(ac_lines)))
+        has_active_tasks = bool(self.tasks) and (
+            not self._tasks_finalized
+            and (
+                bool(self._active_spinners)
+                or any(t.get("status") in ("in_progress", "pending") for t in self.tasks)
+            )
+        )
         sp_rendered: List[str] = []
-        for sp_t in self._format_spinner_lines()[:above_budget]:
+        if has_active_tasks and above_budget > 0:
+            for cl_t in self._format_step_checklist_lines(max_width=row_w)[:above_budget]:
+                cl_t.truncate(row_w, overflow="crop")
+                sp_rendered.append(self._render_single_line_ansi(cl_t, row_w))
+        rem_sp_budget = max(0, above_budget - len(sp_rendered))
+        for sp_t in self._format_spinner_lines(hide_plain_thinking=has_active_tasks)[:rem_sp_budget]:
             sp_t.truncate(row_w, overflow="crop")
             sp_rendered.append(self._render_single_line_ansi(sp_t, row_w))
 
@@ -8942,7 +9338,7 @@ class LocalAICLI:
                 "- You may invoke `run_shell_command` to run tests, linters, builds, or git commands; "
                 "every shell command is presented to the user for manual acceptance before execution.\n"
                 "- Use `create_artifact` to save structured Markdown plans, code reviews, or architecture docs.\n"
-                "- Use `manage_tasks` to track multi-step progress and `delegate_subagent` for isolated sub-investigations.\n"
+                "- MULTI-STEP CHECKLIST (`manage_tasks`): Whenever a user request requires 3 or more distinct steps (multi-file edits, staged builds, research + implementation + verification), call `manage_tasks` at the start with the full ordered list of concise imperative steps (2-6 words each, marking step 1 `in_progress` and the rest `pending`). Update `manage_tasks` each time a step finishes (`done` -> next `in_progress`), and mark all steps `done` before your final reply. Use `delegate_subagent` for isolated sub-investigations.\n"
                 "- Use `get_documentation` and `get_skill` whenever you need to check Thule specs, guidelines, or domain skills during a task.\n"
                 "- When asked to generate or create an agent, workflow, theme, plugin, or skill, consult Thule documentation (via `get_documentation` or reading `docs/`) and use `create_agent`, `create_workflow`, `create_theme`, `create_plugin`, or `create_skill` (which creates Claude-compatible `SKILL.md` packages). Always adhere strictly to the schema, lifecycle, and best practices.\n"
                 "- PLUGIN SDK: Plugins are Python files in `~/.local_ai_cli/Plugins/<name>.py` (or `<name>/plugin.py` packages) defining `PLUGIN_META = {\"name\": ..., \"version\": \"0.1.0\", \"author\": ..., \"description\": ...}` "
@@ -9219,6 +9615,12 @@ class LocalAICLI:
         if not allowed:
             self.chat_items.append(f"[{self.colors['err']}]PreToolUse hook blocked {fn_name}: {hook_msg}[/]")
             return f"Blocked by PreToolUse hook: {hook_msg}"
+
+        act_label = self._describe_tool_activity(fn_name, args)
+        if act_label:
+            self._step_activity = act_label
+            if self.tasks and not self._tasks_finalized and self.active_tab == "prompt":
+                self.render_prompt_view("", 0)
 
         if fn_name == "list_files":
             rel = args.get("path", ".") or "."
@@ -9613,14 +10015,22 @@ class LocalAICLI:
             return f"Saved artifact to {art_path}"
 
         if fn_name == "manage_tasks":
-            raw_tasks = args.get("tasks") or []
+            raw_tasks = args.get("tasks") or args.get("steps") or []
             self.tasks = [
                 {"title": str(t.get("title", "")), "status": str(t.get("status", "pending"))}
                 for t in raw_tasks
+                if isinstance(t, dict) and str(t.get("title", "")).strip()
             ]
             done_c = sum(1 for t in self.tasks if t["status"] == "done")
-            self.chat_items.append(f"[dim]tasks updated ({done_c}/{len(self.tasks)} done)[/]")
-            return f"Updated {len(self.tasks)} tasks."
+            all_finished = bool(self.tasks) and all(
+                t["status"] in ("done", "skipped", "failed") for t in self.tasks
+            )
+            self._tasks_finalized = all_finished
+            if all_finished:
+                self.chat_items.append(Group(*self._format_step_checklist_lines(final=True)))
+            if self.active_tab == "prompt":
+                self.render_prompt_view("", 0)
+            return f"Updated {len(self.tasks)} steps ({done_c}/{len(self.tasks)} done)."
 
         if fn_name == "delegate_subagent":
             sub_name = args.get("agent_name", "reviewer")
@@ -9867,6 +10277,10 @@ class LocalAICLI:
     # 6. AGENT & WORKFLOW STREAMING EXECUTION ENGINE
     # --------------------------------------------------------------------------
     async def dispatch_prompt(self, user_text: str) -> None:
+        if self._tasks_finalized:
+            self.tasks.clear()
+            self._tasks_finalized = False
+        self._step_activity = ""
         ok_prompt, prompt_hook_out = run_lifecycle_hooks("UserPromptSubmit", {"prompt": user_text})
         if not ok_prompt:
             self.chat_items.append(f"[{self.colors['err']}]Blocked by UserPromptSubmit hook: {prompt_hook_out}[/]")
@@ -9962,16 +10376,38 @@ class LocalAICLI:
             exec_num = 0
             max_hops = max(12, len(wf.steps) * 4)
 
+            if len(wf.steps) >= 2:
+                self.tasks = [
+                    {
+                        "title": (
+                            f"{st.id or f'step_{i+1}'}: {(st.instruction or st.step_type or st.agent)[:54]}"
+                            if (st.instruction and st.instruction != "{{goal}}")
+                            else f"{st.id or f'step_{i+1}'} ({st.step_type if st.step_type != 'agent' else st.agent})"
+                        ),
+                        "status": "pending",
+                    }
+                    for i, st in enumerate(wf.steps)
+                ]
+                self._tasks_finalized = False
+
             while 0 <= cur < len(wf.steps) and exec_num < max_hops and not wf_ctx.halted:
                 step = wf.steps[cur]
                 wf_ctx.current_step_index = cur
                 step_id = step.id or f"step_{cur + 1}"
                 if step.when and not _eval_when(step.when):
+                    if len(self.tasks) == len(wf.steps):
+                        self.tasks[cur]["status"] = "skipped"
                     self.chat_items.append(
                         f"[dim][skip {cur + 1}/{len(wf.steps)} ({step_id}) — condition '{step.when}' false][/]"
                     )
                     cur += 1
                     continue
+
+                if len(self.tasks) == len(wf.steps):
+                    self.tasks[cur]["status"] = "in_progress"
+                    self._step_activity = f"Running {step_id}..."
+                    if self.active_tab == "prompt":
+                        self.render_prompt_view("", 0)
 
                 rendered_instr = _render_tpl(step.instruction)
                 before_res = await PLUGIN_REGISTRY.run_workflow_hooks(
@@ -10149,6 +10585,10 @@ class LocalAICLI:
                     break
 
                 failed = (custom_status == "fail") if custom_status else bool(re.search(r"\b(FAIL|FAILED|ERROR)\b", step_output))
+                if len(self.tasks) == len(wf.steps):
+                    self.tasks[cur]["status"] = "failed" if failed else "done"
+                    if self.active_tab == "prompt":
+                        self.render_prompt_view("", 0)
                 target = custom_next or (step.on_fail if failed else step.on_pass) or step.next
                 if target:
                     if target.lower() == "end":
@@ -10170,6 +10610,9 @@ class LocalAICLI:
                 cur += 1
 
             await PLUGIN_REGISTRY.run_workflow_hooks("AfterWorkflow", wf_ctx)
+            if len(wf.steps) >= 2 and self.tasks:
+                self._tasks_finalized = True
+                self.chat_items.append(Group(*self._format_step_checklist_lines(final=True)))
         else:
             agent = agents.get(self.config.active_name) or agents.get("default") or AgentDef(
                 name="default",
@@ -10223,14 +10666,61 @@ class LocalAICLI:
         except asyncio.CancelledError:
             pass
 
-    def _start_thinking_spinner(self, label: str = "", verb: str = "Thinking") -> int:
+    def _start_thinking_spinner(
+        self,
+        label: str = "",
+        verb: str = "Thinking",
+        progress: Optional[float] = None,
+        progress_detail: str = "",
+    ) -> int:
         self._spinner_seq += 1
         sid = self._spinner_seq
-        self._active_spinners.append({"id": sid, "label": label, "verb": verb, "tick": sid - 1})
+        entry: Dict[str, Any] = {
+            "id": sid,
+            "label": label,
+            "verb": verb,
+            "tick": sid - 1,
+            "progress": progress,
+            "progress_detail": progress_detail,
+        }
+        self._active_spinners.append(entry)
+        if verb == "Thinking" and not self._step_activity:
+            self._step_activity = "Thinking..."
         self._render_active_spinners()
         if self._spinner_task is None or self._spinner_task.done():
-            self._spinner_task = asyncio.create_task(self._spinner_loop())
+            try:
+                asyncio.get_running_loop()
+                self._spinner_task = asyncio.create_task(self._spinner_loop())
+            except RuntimeError:
+                pass
         return sid
+
+    def _update_thinking_spinner(
+        self,
+        sid: int,
+        label: Optional[str] = None,
+        verb: Optional[str] = None,
+        progress: Optional[float] = None,
+        progress_detail: Optional[str] = None,
+    ) -> None:
+        changed = False
+        for entry in self._active_spinners:
+            if entry["id"] == sid:
+                if label is not None and entry.get("label") != label:
+                    entry["label"] = label
+                    changed = True
+                if verb is not None and entry.get("verb") != verb:
+                    entry["verb"] = verb
+                    changed = True
+                if progress is not None and entry.get("progress") != progress:
+                    entry["progress"] = progress
+                    changed = True
+                if progress_detail is not None and entry.get("progress_detail") != progress_detail:
+                    entry["progress_detail"] = progress_detail
+                    changed = True
+                break
+        if changed:
+            self._render_active_spinners()
 
     async def _stop_thinking_spinner(self, sid: int) -> None:
         before = len(self._active_spinners)
@@ -13478,6 +13968,9 @@ class LocalAICLI:
                 elif cur_spec.setting_type == "bool":
                     cur_val_disp = "ON" if cur_val else "OFF"
                     def_val_disp = "ON" if cur_spec.default else "OFF"
+                elif cur_spec.setting_type == "model":
+                    cur_val_disp = str(cur_val) if str(cur_val) != "" else "(inherit active)"
+                    def_val_disp = str(cur_spec.default) if str(cur_spec.default) != "" else "(inherit active)"
                 else:
                     cur_val_disp = str(cur_val) if str(cur_val) != "" else "(blank)"
                     def_val_disp = str(cur_spec.default) if str(cur_spec.default) != "" else "(blank)"
@@ -13487,7 +13980,7 @@ class LocalAICLI:
                     Rule(style="dim"),
                     f"[bold]Current Value:[/]  [{c['grad_end']}]{cur_val_disp}[/]",
                     f"[bold]Default Value:[/]  [dim]{def_val_disp}[/]",
-                    f"[bold]Setting Type:[/]   [dim]{cur_spec.setting_type}[/]",
+                    f"[bold]Setting Type:[/]   [dim]{cur_spec.setting_type}{' (interactive models list)' if cur_spec.setting_type == 'model' else ''}[/]",
                 ]
                 if cur_spec.options:
                     opt_parts = [
@@ -13561,6 +14054,19 @@ class LocalAICLI:
                         new_v = opts[(cur_i + 1) % len(opts)]
                         PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, new_v)
                         status_msg = f"{cur_spec.label}: {new_v}"
+                    elif st == "model":
+                        c_url = str(PLUGIN_REGISTRY.get_plugin_setting(active_slug, cur_spec.base_url_key, "") or "") if cur_spec.base_url_key else ""
+                        c_key = str(PLUGIN_REGISTRY.get_plugin_setting(active_slug, cur_spec.api_key_key, "") or "") if cur_spec.api_key_key else ""
+                        picked = self.pick_model_from_list(
+                            f"Select {cur_spec.label} (current: {cur_val or 'inherit active'}):",
+                            current_value=str(cur_val or ""),
+                            custom_base_url=c_url,
+                            custom_api_key=c_key,
+                            allow_inherit=True,
+                        )
+                        if picked is not None:
+                            PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, picked)
+                            status_msg = f"{cur_spec.label}: {picked or '(inherit active)'}"
                     elif st == "secret":
                         val = self._prompt_line_field(cur_spec.label, str(cur_val or ""), mask=True)
                         PLUGIN_REGISTRY.set_plugin_setting(active_slug, cur_spec.key, val)

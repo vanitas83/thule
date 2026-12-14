@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import argparse
 import atexit
@@ -38,6 +38,7 @@ from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.layout import Layout
 from rich.markdown import Markdown
+from rich.markup import escape as markup_escape
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
@@ -4342,6 +4343,32 @@ TOOL_DEFINITIONS = [
             }
         }
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_context_usage",
+            "description": "Inspect the current context window usage (used tokens, num_ctx limit, percentage, message count, and per-role token breakdown).",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compact_context",
+            "description": "Compact the current conversation history (equivalent to /compact) by summarizing older turns into a concise summary to free up context window space. Call whenever context usage is high or before a new phase of work.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "focus": {"type": "string", "description": "Optional instructions on what file paths, decisions, or open tasks to preserve in the summary."}
+                },
+                "required": []
+            }
+        }
+    },
 ]
 
 
@@ -4543,6 +4570,8 @@ class LocalAICLI:
         self.thoughts: List[str] = []
         self.prompt_tokens = 0
         self.completion_tokens = 0
+        self._last_request_prompt_tokens = 0
+        self._active_convo: Optional[List[Dict[str, Any]]] = None
         self.messages: List[Dict[str, Any]] = []
         self.prompt_history: List[str] = []
         self.scroll_offset = 0
@@ -4761,6 +4790,8 @@ class LocalAICLI:
         self.session_name = "default"
         self.prompt_tokens = 0
         self.completion_tokens = 0
+        self._last_request_prompt_tokens = 0
+        self._active_convo: Optional[List[Dict[str, Any]]] = None
         if hasattr(self, "checkpoints"):
             self.checkpoints.clear()
 
@@ -4772,6 +4803,7 @@ class LocalAICLI:
         self.messages = list(data.get("messages", []))
         self.prompt_tokens = data.get("prompt_tokens", 0)
         self.completion_tokens = data.get("completion_tokens", 0)
+        self._last_request_prompt_tokens = self.estimate_convo_tokens(self.messages)
         self.chat_items.clear()
         self.scroll_offset = 0
         self._invalidate_prompt_screen()
@@ -6687,16 +6719,90 @@ class LocalAICLI:
             return text
         return ""
 
-    async def compact_session(self) -> None:
-        if len(self.messages) <= 4:
-            self.chat_items.append("[dim]Session is already compact.[/]")
-            return
-        sys_msg = self.messages[0] if self.messages[0].get("role") == "system" else None
+    @staticmethod
+    def _run_async_blocking(coro: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+
+    @staticmethod
+    def estimate_convo_tokens(convo: List[Dict[str, Any]]) -> int:
+        total_chars = 0
+        for m in convo:
+            total_chars += len(str(m.get("content") or ""))
+            tcs = m.get("tool_calls")
+            if tcs:
+                try:
+                    total_chars += len(json.dumps(tcs))
+                except Exception:
+                    total_chars += len(str(tcs))
+        return max(0, (total_chars // 4) + (len(convo) * 4))
+
+    def get_context_usage_info(self, convo: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        target = convo if convo is not None else self.messages
+        ctx_cap = max(2048, int(self.config.num_ctx))
+        est_tok = self.estimate_convo_tokens(target)
+        # Prefer the most recent request's reported prompt_tokens when available for self.messages,
+        # otherwise fall back to the live message estimate (always accurate after compaction/subagents).
+        if target is self.messages and self._last_request_prompt_tokens > 0:
+            used_tok = max(self._last_request_prompt_tokens, est_tok)
+        else:
+            used_tok = est_tok
+        pct_used = min(100, int((used_tok / ctx_cap) * 100))
+        return {
+            "used_tokens": used_tok,
+            "estimated_tokens": est_tok,
+            "num_ctx": ctx_cap,
+            "pct_used": pct_used,
+            "message_count": len(target),
+        }
+
+    async def compact_session(
+        self,
+        instructions: str = "",
+        target_convo: Optional[List[Dict[str, Any]]] = None,
+        preserve_trailing_tool_call: bool = False,
+    ) -> Tuple[bool, str]:
+        convo = target_convo if target_convo is not None else self.messages
+        if len(convo) <= 4:
+            msg = "Session is already compact."
+            self.chat_items.append(f"[dim]{msg}[/]")
+            return False, msg
+
+        trailing_assistant_msg: Optional[Dict[str, Any]] = None
+        summarize_slice = convo
+        if (
+            preserve_trailing_tool_call
+            and convo
+            and convo[-1].get("role") == "assistant"
+            and convo[-1].get("tool_calls")
+        ):
+            trailing_assistant_msg = convo[-1]
+            summarize_slice = convo[:-1]
+
+        sys_msg = summarize_slice[0] if summarize_slice and summarize_slice[0].get("role") == "system" else None
         convo_text = "\n\n".join(
             f"{m.get('role')}: {str(m.get('content', ''))[:1200]}"
-            for m in self.messages
+            for m in summarize_slice
             if m.get("role") in ("user", "assistant") and m.get("content")
         )
+        if not convo_text.strip():
+            msg = "No conversation text to compact."
+            self.chat_items.append(f"[dim]{msg}[/]")
+            return False, msg
+
+        max_chars = max(8000, int(self.config.num_ctx) * 2)
+        if len(convo_text) > max_chars:
+            convo_text = "... [earlier turns truncated] ...\n\n" + convo_text[-max_chars:]
+
+        sys_instr = "Summarize this coding session concisely, preserving file paths, decisions, and open tasks."
+        if instructions.strip():
+            sys_instr += f"\nFocus especially on: {instructions.strip()}"
+
         agents, _ = load_agents_and_workflows()
         ag = agents.get(self.config.active_name) or AgentDef("default", "", "")
         _, base_url, api_key, model_name = self.resolve_endpoint(ag)
@@ -6711,26 +6817,47 @@ class LocalAICLI:
                     json={
                         "model": model_name,
                         "messages": [
-                            {
-                                "role": "system",
-                                "content": "Summarize this coding session concisely, preserving file paths, decisions, and open tasks.",
-                            },
+                            {"role": "system", "content": sys_instr},
                             {"role": "user", "content": convo_text},
                         ],
                         "temperature": 0.1,
                     },
                 )
                 resp.raise_for_status()
-                summary = resp.json()["choices"][0]["message"]["content"].strip()
-                new_msgs = []
+                data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    raise RuntimeError("Model returned no completion choices")
+                msg_obj = choices[0].get("message") or {}
+                summary = (msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()
+                if not summary:
+                    raise RuntimeError("Model returned an empty compaction summary")
+
+                new_msgs: List[Dict[str, Any]] = []
                 if sys_msg:
                     new_msgs.append(sys_msg)
                 new_msgs.append({"role": "user", "content": f"[Compacted Session Summary]\n{summary}"})
-                self.messages = new_msgs
-                self.chat_items.append(f"[{self.colors['ok']}]Session compacted.[/]\n[dim]{summary}[/]")
+                if trailing_assistant_msg is not None:
+                    new_msgs.append(trailing_assistant_msg)
+                convo[:] = new_msgs
+
+                est_tok = self.estimate_convo_tokens(convo)
+                if convo is self.messages:
+                    self.prompt_tokens = est_tok
+                    self.completion_tokens = 0
+                    self._last_request_prompt_tokens = est_tok
+                    self._ctx_warned_at_tokens = 0
+                    self._auto_compacted_at_tokens = 0
+
+                self.chat_items.append(
+                    f"[{self.colors['ok']}]Session compacted.[/]\n[dim]{markup_escape(summary)}[/]"
+                )
                 self.save_session()
+                return True, summary
         except Exception as exc:
-            self.chat_items.append(f"[{self.colors['err']}]Compact failed: {exc}[/]")
+            err_txt = str(exc)
+            self.chat_items.append(f"[{self.colors['err']}]Compact failed: {markup_escape(err_txt)}[/]")
+            return False, f"Compact failed: {err_txt}"
 
     async def ai_create_asset(self, spec: str) -> None:
         parts = spec.strip().split(None, 1)
@@ -7447,9 +7574,10 @@ class LocalAICLI:
             )
             return True
         if cmd == "/context":
-            total_tok = self.prompt_tokens + self.completion_tokens
-            ctx_cap = max(1, int(self.config.num_ctx))
-            pct = min(100, int((total_tok / ctx_cap) * 100))
+            ctx_info = self.get_context_usage_info()
+            total_tok = ctx_info["used_tokens"]
+            ctx_cap = ctx_info["num_ctx"]
+            pct = ctx_info["pct_used"]
             sys_tok = len(self.messages[0]["content"]) // 4 if self.messages and self.messages[0].get("role") == "system" else 0
             chat_tok = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") in ("user", "assistant"))
             tool_tok = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") == "tool")
@@ -7463,6 +7591,7 @@ class LocalAICLI:
                 f"[bold {self.colors['grad_start']}]Context Window Inspector[/]  [dim](session: {self.session_name} / {self.session_id})[/]\n"
                 f"  Usage:   [{self.colors['accent']}]{bar}[/] [bold]{total_tok:,}[/] / {ctx_cap:,} tok ({pct}%)\n"
                 f"  System:  ~{sys_tok:,} tok   |   Chat: ~{chat_tok:,} tok   |   Tool outputs: ~{tool_tok:,} tok\n"
+                f"  Session totals: prompt={self.prompt_tokens:,} · completion={self.completion_tokens:,}\n"
                 f"  Memory:  {mem_chars:,} chars   |   Checkpoints: {len(self.checkpoints)}   |   Queued images: {len(self.pending_images)}"
             )
             return True
@@ -7901,7 +8030,8 @@ class LocalAICLI:
             self.save_session()
             return True
         if cmd == "/compact":
-            asyncio.run(self.compact_session())
+            arg = text[len(cmd):].strip()
+            self._run_async_blocking(self.compact_session(instructions=arg))
             return True
         if cmd == "/init":
             self.init_agents_md()
@@ -8198,6 +8328,10 @@ class LocalAICLI:
             return "Writing artifact..."
         if fn_name == "manage_tasks":
             return ""
+        if fn_name == "compact_context":
+            return "Compacting context..."
+        if fn_name == "get_context_usage":
+            return "Checking context usage..."
         return f"Running {fn_name}..."
 
     def _format_step_checklist_lines(self, max_width: int = 120, final: bool = False) -> List[Text]:
@@ -8829,7 +8963,10 @@ class LocalAICLI:
         )
         temp_console = Console(width=max(20, width), force_terminal=True, color_system=self.console.color_system)
         with temp_console.capture() as cap:
-            temp_console.print(renderable)
+            try:
+                temp_console.print(renderable)
+            except Exception:
+                temp_console.print(Text(str(renderable)))
         return self._normalize_ansi_crlf(cap.get())
 
     def _render_single_line_ansi(self, renderable: Any, width: int) -> str:
@@ -8931,8 +9068,7 @@ class LocalAICLI:
         cwd_short = Path.cwd().name
         git_info = get_git_summary()
         git_seg = f" ({git_info})" if git_info else ""
-        used_tokens = self.prompt_tokens + self.completion_tokens
-        ctx_pct = min(100, int((used_tokens / max(1, self.config.num_ctx)) * 100))
+        ctx_pct = self.get_context_usage_info()["pct_used"]
         if ctx_pct >= 95:
             ctx_badge = f"[bold {self.colors['err']}]ctx:{ctx_pct}% (!)[/]"
         elif ctx_pct >= 85:
@@ -9339,6 +9475,7 @@ class LocalAICLI:
                 "every shell command is presented to the user for manual acceptance before execution.\n"
                 "- Use `create_artifact` to save structured Markdown plans, code reviews, or architecture docs.\n"
                 "- MULTI-STEP CHECKLIST (`manage_tasks`): Whenever a user request requires 3 or more distinct steps (multi-file edits, staged builds, research + implementation + verification), call `manage_tasks` at the start with the full ordered list of concise imperative steps (2-6 words each, marking step 1 `in_progress` and the rest `pending`). Update `manage_tasks` each time a step finishes (`done` -> next `in_progress`), and mark all steps `done` before your final reply. Use `delegate_subagent` for isolated sub-investigations.\n"
+                "- CONTEXT MANAGEMENT: Your live context window usage is shown in `[Runtime Context Usage: ...]` at the end of the system prompt (and you can inspect a detailed breakdown with `get_context_usage`). You may call `compact_context` (equivalent to `/compact`) whenever context usage is getting high or you want to summarize older turns and free up space.\n"
                 "- Use `get_documentation` and `get_skill` whenever you need to check Thule specs, guidelines, or domain skills during a task.\n"
                 "- When asked to generate or create an agent, workflow, theme, plugin, or skill, consult Thule documentation (via `get_documentation` or reading `docs/`) and use `create_agent`, `create_workflow`, `create_theme`, `create_plugin`, or `create_skill` (which creates Claude-compatible `SKILL.md` packages). Always adhere strictly to the schema, lifecycle, and best practices.\n"
                 "- PLUGIN SDK: Plugins are Python files in `~/.local_ai_cli/Plugins/<name>.py` (or `<name>/plugin.py` packages) defining `PLUGIN_META = {\"name\": ..., \"version\": \"0.1.0\", \"author\": ..., \"description\": ...}` "
@@ -10099,6 +10236,37 @@ class LocalAICLI:
             self.config.save()
             self.chat_items.append(f"[{self.colors['ok']}]created & activated workflow: {slug}[/]")
             return f"Created and activated workflow '{slug}' with {len(steps)} steps."
+
+        if fn_name == "get_context_usage":
+            target_convo = self._active_convo if self._active_convo is not None else self.messages
+            info = self.get_context_usage_info(target_convo)
+            sys_tok = len(str(target_convo[0].get("content") or "")) // 4 if target_convo and target_convo[0].get("role") == "system" else 0
+            chat_tok = sum(len(str(m.get("content") or "")) // 4 for m in target_convo if m.get("role") in ("user", "assistant"))
+            tool_tok = sum(len(str(m.get("content") or "")) // 4 for m in target_convo if m.get("role") == "tool")
+            return json.dumps({
+                **info,
+                "breakdown_estimated": {
+                    "system": sys_tok,
+                    "chat": chat_tok,
+                    "tool": tool_tok,
+                },
+            }, indent=2)
+
+        if fn_name == "compact_context":
+            focus = str(args.get("focus") or args.get("instructions") or "").strip()
+            target_convo = self._active_convo if self._active_convo is not None else self.messages
+            ok, result_txt = await self.compact_session(
+                instructions=focus,
+                target_convo=target_convo,
+                preserve_trailing_tool_call=True,
+            )
+            if not ok:
+                return result_txt
+            new_info = self.get_context_usage_info(target_convo)
+            return (
+                f"Context compacted ({new_info['used_tokens']:,} / {new_info['num_ctx']:,} tokens, "
+                f"{new_info['pct_used']}%, {new_info['message_count']} messages).\nSummary:\n{result_txt}"
+            )
 
         if fn_name == "get_documentation":
             if not self.config.auto_docs_skills:
@@ -10979,8 +11147,12 @@ class LocalAICLI:
 
                   usage = chunk.get("usage")
                   if usage:
-                      self.prompt_tokens += usage.get("prompt_tokens", 0)
-                      self.completion_tokens += usage.get("completion_tokens", 0)
+                      p_tok = usage.get("prompt_tokens", 0) or 0
+                      c_tok = usage.get("completion_tokens", 0) or 0
+                      if p_tok:
+                          self._last_request_prompt_tokens = p_tok + c_tok
+                      self.prompt_tokens += p_tok
+                      self.completion_tokens += c_tok
 
                   choices = chunk.get("choices") or []
                   if not choices:
@@ -11089,13 +11261,16 @@ class LocalAICLI:
             headers["Authorization"] = f"Bearer {api_key}"
 
         final_assistant_text = ""
+        prev_active_convo = self._active_convo
+        self._active_convo = convo
 
         try:
             async with httpx.AsyncClient(timeout=180.0) as client:
                 for _ in range(16):
-                    used_tok = self.prompt_tokens + self.completion_tokens
-                    ctx_cap = max(2048, int(self.config.num_ctx))
-                    pct_used = int((used_tok / ctx_cap) * 100)
+                    ctx_info = self.get_context_usage_info(convo)
+                    used_tok = ctx_info["used_tokens"]
+                    ctx_cap = ctx_info["num_ctx"]
+                    pct_used = ctx_info["pct_used"]
                     if used_tok >= int(ctx_cap * 0.85) and used_tok > getattr(self, "_ctx_warned_at_tokens", 0) + 1024:
                         self._ctx_warned_at_tokens = used_tok
                         self.chat_items.append(
@@ -11112,12 +11287,25 @@ class LocalAICLI:
                             f"[{self.colors['warn']}]⟳ Context at {pct_used}% of num_ctx — auto-compacting session...[/]"
                         )
                         await self.compact_session()
+                        ctx_info = self.get_context_usage_info(convo)
+                        used_tok = ctx_info["used_tokens"]
+                        ctx_cap = ctx_info["num_ctx"]
+                        pct_used = ctx_info["pct_used"]
 
                     spinner_id = self._start_thinking_spinner(label)
 
+                    req_messages = list(convo)
+                    if req_messages and req_messages[0].get("role") == "system":
+                        sys_copy = dict(req_messages[0])
+                        sys_copy["content"] = (
+                            f"{sys_copy.get('content', '')}\n\n"
+                            f"[Runtime Context Usage: {used_tok:,} / {ctx_cap:,} tokens ({pct_used}%) | {len(convo)} messages]"
+                        )
+                        req_messages[0] = sys_copy
+
                     payload: Dict[str, Any] = {
                         "model": model_name,
-                        "messages": convo,
+                        "messages": req_messages,
                         "temperature": self.config.temperature,
                         "max_tokens": self.config.max_tokens,
                         "tools": get_all_tool_definitions(
@@ -11153,8 +11341,12 @@ class LocalAICLI:
                             resp.raise_for_status()
                             data = resp.json()
                             usage = data.get("usage", {})
-                            self.prompt_tokens += usage.get("prompt_tokens", 0)
-                            self.completion_tokens += usage.get("completion_tokens", 0)
+                            p_tok = usage.get("prompt_tokens", 0) or 0
+                            c_tok = usage.get("completion_tokens", 0) or 0
+                            if p_tok:
+                                self._last_request_prompt_tokens = p_tok + c_tok
+                            self.prompt_tokens += p_tok
+                            self.completion_tokens += c_tok
                             msg = dict(data["choices"][0]["message"])
                             if data["choices"][0].get("finish_reason"):
                                 msg["_finish_reason"] = data["choices"][0]["finish_reason"]
@@ -11306,8 +11498,10 @@ class LocalAICLI:
                         break
         except Exception as exc:
             err_msg = f"error ({label} @ {base_url}): {exc}"
-            self.chat_items.append(f"[{self.colors['err']}]{err_msg}[/]")
+            self.chat_items.append(f"[{self.colors['err']}]{markup_escape(err_msg)}[/]")
             return err_msg
+        finally:
+            self._active_convo = prev_active_convo
 
         return final_assistant_text
 
@@ -12961,6 +13155,7 @@ class LocalAICLI:
                 self.messages = chosen.get("messages", [])
                 self.prompt_tokens = chosen.get("prompt_tokens", 0)
                 self.completion_tokens = chosen.get("completion_tokens", 0)
+                self._last_request_prompt_tokens = self.estimate_convo_tokens(self.messages)
                 self.chat_items.clear()
                 self.scroll_offset = 0
                 self._invalidate_prompt_screen()

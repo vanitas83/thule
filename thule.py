@@ -33,17 +33,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from rich.align import Align
-from rich.box import DOUBLE, HEAVY, MINIMAL, ROUNDED, SQUARE
+from rich.box import DOUBLE, HEAVY, HORIZONTALS, MINIMAL, ROUNDED, SIMPLE, SQUARE
 from rich.cells import cell_len
-from rich.console import Console, Group
+from rich.console import Console, ConsoleOptions, Group, RenderResult
 from rich.layout import Layout
-from rich.markdown import Markdown
+from rich.markdown import Markdown, TableElement
 from rich.markup import escape as markup_escape
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
+from rich.theme import Theme as RichTheme
 
 CHANGELOG: List[Dict[str, Any]] = [
     {
@@ -749,6 +750,54 @@ BOX_STYLES: Dict[str, Any] = {
     "none": None,
 }
 
+EXECUTION_MODES = ("auto", "default", "build", "plan")
+
+TABLE_BOX_STYLES: Dict[str, Any] = {
+    "rounded": ROUNDED,
+    "simple": SIMPLE,
+    "minimal": MINIMAL,
+    "horizontals": HORIZONTALS,
+}
+
+
+class ThuleTableElement(TableElement):
+    """Render Markdown tables with clean Antigravity-style subtle grey borders."""
+
+    border_style: str = "#444444"
+    box_style: Any = ROUNDED
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        table = Table(
+            box=self.box_style,
+            border_style=self.border_style,
+            header_style="bold",
+            pad_edge=True,
+            padding=(0, 1),
+            show_edge=True,
+            collapse_padding=False,
+        )
+        if self.header is not None and self.header.row is not None:
+            for column in self.header.row.cells:
+                heading = column.content.copy()
+                heading.stylize("markdown.table.header")
+                table.add_column(heading)
+        if self.body is not None:
+            for row in self.body.rows:
+                row_content = [element.content for element in row.cells]
+                table.add_row(*row_content)
+        yield table
+
+
+class ThuleMarkdown(Markdown):
+    """Markdown renderer using Antigravity-style tables."""
+
+    elements = {
+        **Markdown.elements,
+        "table_open": ThuleTableElement,
+    }
+
 DEFAULT_LAYOUT: Dict[str, Any] = {
     "header_style": "default",     # "default" | "antigravity"
     "header_align": "center",      # "left" | "center" | "right"
@@ -759,20 +808,28 @@ DEFAULT_LAYOUT: Dict[str, Any] = {
     "split_mode": "horizontal",    # "horizontal" | "vertical" | "inspector_only"
     "split_ratio": 0.36,           # 0.20 .. 0.65
     "panel_box": "rounded",        # "rounded" | "heavy" | "double" | "square" | "minimal" | "none"
+    "table_box": "rounded",        # "rounded" | "simple" | "minimal" | "horizontals"
     "prompt_prefix": "> ",         # e.g. "> ", "❯ ", "λ "
     "prompt_rule": "line",         # "line" | "none"
     "compact_logo": False,         # True forces compact logo
+    "diff_style": "split",         # "split" | "unified"
 }
 
 DEFAULT_THEME: Dict[str, Any] = {
     "name": "default",
-    "accent": "#7b3ae5",
-    "user": "#3b82f6",
-    "ok": "#22c55e",
-    "warn": "#eab308",
-    "err": "#ef4444",
-    "grad_start": "#3b82f6",
-    "grad_end": "#ab04d9",
+    "accent": "#7e6bc4",
+    "user": "#6389b8",
+    "ok": "#5da372",
+    "warn": "#bfa054",
+    "err": "#c26464",
+    "grad_start": "#6389b8",
+    "grad_end": "#966ab8",
+    "border": "#444444",
+    "muted": "#7a7a7a",
+    "diff_add_bg": "#152530",
+    "diff_add_fg": "#7fb5d4",
+    "diff_del_bg": "#2b171f",
+    "diff_del_fg": "#d47f8d",
     "layout": DEFAULT_LAYOUT.copy(),
 }
 
@@ -801,12 +858,16 @@ def sanitize_layout(raw: Any) -> Dict[str, Any]:
             pass
     if str(raw.get("panel_box", "")).lower() in BOX_STYLES:
         ly["panel_box"] = str(raw["panel_box"]).lower()
+    if str(raw.get("table_box", "")).lower() in ("rounded", "simple", "minimal", "horizontals"):
+        ly["table_box"] = str(raw["table_box"]).lower()
     if "prompt_prefix" in raw and raw["prompt_prefix"] is not None:
         ly["prompt_prefix"] = str(raw["prompt_prefix"])[:12]
     if str(raw.get("prompt_rule", "")).lower() in ("line", "none"):
         ly["prompt_rule"] = str(raw["prompt_rule"]).lower()
     if "compact_logo" in raw:
         ly["compact_logo"] = bool(raw["compact_logo"])
+    if str(raw.get("diff_style", "")).lower() in ("split", "unified"):
+        ly["diff_style"] = str(raw["diff_style"]).lower()
     return ly
 
 TABS = ["prompt", "agents", "mcp", "advanced", "history", "settings"]
@@ -877,8 +938,20 @@ PROVIDER_PRESETS: List[Dict[str, str]] = [
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     h = hex_color.lstrip("#")
     if len(h) != 6:
-        return (59, 130, 246)
+        return (99, 137, 184)
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _desaturate_hex(hex_color: str, factor: float = 0.20) -> str:
+    """Reduce saturation of a #rrggbb color by `factor` (0.0..1.0) using HLS."""
+    import colorsys
+    if not re.match(r"^#[0-9a-fA-F]{6}$", str(hex_color or "").strip()):
+        return hex_color
+    r, g, b = _hex_to_rgb(hex_color)
+    h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    s = max(0.0, s * (1.0 - max(0.0, min(1.0, factor))))
+    nr, ng, nb = colorsys.hls_to_rgb(h, l, s)
+    return f"#{int(round(nr * 255)):02x}{int(round(ng * 255)):02x}{int(round(nb * 255)):02x}"
 
 
 def _interpolate_hex(start_hex: str, end_hex: str, t: float) -> str:
@@ -1279,63 +1352,107 @@ def seed_defaults() -> None:
     external_themes = [
         {
             "name": "mono",
-            "accent": "#e5e7eb",
-            "user": "#ffffff",
-            "ok": "#d1d5db",
-            "warn": "#9ca3af",
-            "err": "#ffffff",
-            "grad_start": "#ffffff",
-            "grad_end": "#6b7280",
+            "accent": "#c4c7cc",
+            "user": "#dcdedf",
+            "ok": "#a8adb5",
+            "warn": "#828791",
+            "err": "#d4d4d4",
+            "grad_start": "#d4d4d4",
+            "grad_end": "#63666b",
+            "border": "#444444",
+            "muted": "#7a7a7a",
         },
         {
             "name": "cyan",
-            "accent": "#06b6d4",
-            "user": "#38bdf8",
-            "ok": "#22c55e",
-            "warn": "#eab308",
-            "err": "#ef4444",
-            "grad_start": "#06b6d4",
-            "grad_end": "#3b82f6",
+            "accent": "#4f9ba8",
+            "user": "#649ec2",
+            "ok": "#5da372",
+            "warn": "#bfa054",
+            "err": "#c26464",
+            "grad_start": "#4f9ba8",
+            "grad_end": "#5c82b8",
+            "border": "#444444",
+            "muted": "#7a7a7a",
         },
         {
             "name": "emerald",
-            "accent": "#10b981",
-            "user": "#34d399",
-            "ok": "#22c55e",
-            "warn": "#f59e0b",
-            "err": "#ef4444",
-            "grad_start": "#10b981",
-            "grad_end": "#06b6d4",
+            "accent": "#4e997d",
+            "user": "#63ab8f",
+            "ok": "#5da372",
+            "warn": "#c48f45",
+            "err": "#c26464",
+            "grad_start": "#4e997d",
+            "grad_end": "#4f9ba8",
+            "border": "#444444",
+            "muted": "#7a7a7a",
         },
         {
             "name": "amber",
-            "accent": "#f59e0b",
-            "user": "#fbbf24",
-            "ok": "#22c55e",
-            "warn": "#f97316",
-            "err": "#ef4444",
-            "grad_start": "#f59e0b",
-            "grad_end": "#ea580c",
+            "accent": "#c48f45",
+            "user": "#cfa461",
+            "ok": "#5da372",
+            "warn": "#c47945",
+            "err": "#c26464",
+            "grad_start": "#c48f45",
+            "grad_end": "#b06546",
+            "border": "#444444",
+            "muted": "#7a7a7a",
         },
         {
             "name": "ruby",
-            "accent": "#e11d48",
-            "user": "#fb7185",
-            "ok": "#22c55e",
-            "warn": "#f59e0b",
-            "err": "#f43f5e",
-            "grad_start": "#f43f5e",
-            "grad_end": "#9f1239",
+            "accent": "#b5566a",
+            "user": "#c77987",
+            "ok": "#5da372",
+            "warn": "#c48f45",
+            "err": "#bd596b",
+            "grad_start": "#bd596b",
+            "grad_end": "#853d4e",
+            "border": "#444444",
+            "muted": "#7a7a7a",
         },
         {
             "name": "claude",
-            "accent": "#d97757",
-            "user": "#e89b7e",
+            "accent": "#b8765e",
+            "user": "#c48f7b",
+            "ok": "#648c70",
+            "warn": "#b88c58",
+            "err": "#ad5a5a",
+            "grad_start": "#bd7d66",
+            "grad_end": "#9c5c46",
+            "border": "#424242",
+            "muted": "#7a7a7a",
+        },
+        {
+            "name": "opencode",
+            "accent": "#d49b72",
+            "user": "#7da0bf",
             "ok": "#6b9e78",
-            "warn": "#d99b52",
-            "err": "#c94a4a",
-            "grad_start": "#e08263",
-            "grad_end": "#b85636",
+            "warn": "#c9a265",
+            "err": "#bf6b6b",
+            "grad_start": "#d49b72",
+            "grad_end": "#8c8c8c",
+            "border": "#333333",
+            "muted": "#737373",
+            "diff_add_bg": "#152530",
+            "diff_add_fg": "#7fb5d4",
+            "diff_del_bg": "#2b171f",
+            "diff_del_fg": "#d47f8d",
+            "layout": {
+                "header_style": "antigravity",
+                "header_align": "left",
+                "header_rule": "line",
+                "tab_separator": " · ",
+                "meta_position": "below",
+                "chat_style": "cli",
+                "split_mode": "vertical",
+                "split_ratio": 0.28,
+                "panel_box": "none",
+                "table_box": "rounded",
+                "prompt_prefix": "> ",
+                "prompt_rule": "line",
+                "compact_logo": True,
+                "diff_style": "split",
+            },
         },
     ]
     for th in external_themes:
@@ -3940,16 +4057,157 @@ def format_unified_diff(old_text: str, new_text: str, filename: str) -> str:
         if line.startswith("+++") or line.startswith("---"):
             styled.append(f"[bold]{esc}[/]")
         elif line.startswith("@@"):
-            styled.append(f"[cyan]{esc}[/]")
+            styled.append(f"[#7da0bf]{esc}[/]")
         elif line.startswith("+"):
-            styled.append(f"[green]{esc}[/]")
+            styled.append(f"[#7fb5d4]{esc}[/]")
         elif line.startswith("-"):
-            styled.append(f"[red]{esc}[/]")
+            styled.append(f"[#d47f8d]{esc}[/]")
         else:
             styled.append(f"[dim]{esc}[/]")
     if len(diff_lines) > 60:
         styled.append(f"[dim]... ({len(diff_lines) - 60} more diff lines)[/]")
     return "\n".join(styled)
+
+
+class SplitDiffRenderable:
+    """OpenCode-style side-by-side (or narrow-fallback unified) diff renderable."""
+
+    def __init__(
+        self,
+        title: str,
+        old_text: str,
+        new_text: str,
+        colors: Optional[Dict[str, Any]] = None,
+        diff_style: str = "split",
+        max_rows: int = 80,
+    ) -> None:
+        self.title = title
+        self.old_lines = old_text.splitlines()
+        self.new_lines = new_text.splitlines()
+        self.colors = colors or {}
+        self.diff_style = diff_style
+        self.max_rows = max_rows
+
+    def _build_rows(self) -> List[Tuple[Optional[int], str, str, Optional[int], str, str]]:
+        sm = difflib.SequenceMatcher(None, self.old_lines, self.new_lines)
+        groups = list(sm.get_grouped_opcodes(3))
+        rows: List[Tuple[Optional[int], str, str, Optional[int], str, str]] = []
+        for g_idx, group in enumerate(groups):
+            if g_idx > 0:
+                rows.append((None, "sep", "", None, "sep", ""))
+            for tag, i1, i2, j1, j2 in group:
+                if tag == "equal":
+                    for off in range(i2 - i1):
+                        rows.append((i1 + off + 1, " ", self.old_lines[i1 + off], j1 + off + 1, " ", self.new_lines[j1 + off]))
+                elif tag == "replace":
+                    old_seg = self.old_lines[i1:i2]
+                    new_seg = self.new_lines[j1:j2]
+                    span = max(len(old_seg), len(new_seg))
+                    for off in range(span):
+                        l_no = i1 + off + 1 if off < len(old_seg) else None
+                        l_k = "-" if off < len(old_seg) else "empty"
+                        l_txt = old_seg[off] if off < len(old_seg) else ""
+                        r_no = j1 + off + 1 if off < len(new_seg) else None
+                        r_k = "+" if off < len(new_seg) else "empty"
+                        r_txt = new_seg[off] if off < len(new_seg) else ""
+                        rows.append((l_no, l_k, l_txt, r_no, r_k, r_txt))
+                elif tag == "delete":
+                    for off in range(i2 - i1):
+                        rows.append((i1 + off + 1, "-", self.old_lines[i1 + off], None, "empty", ""))
+                elif tag == "insert":
+                    for off in range(j2 - j1):
+                        rows.append((None, "empty", "", j1 + off + 1, "+", self.new_lines[j1 + off]))
+        return rows
+
+    @staticmethod
+    def _fit_cell(text_str: str, width: int) -> str:
+        clean = text_str.expandtabs(4)
+        if cell_len(clean) > width:
+            t = Text(clean)
+            t.truncate(width, overflow="ellipsis")
+            clean = t.plain
+        pad = max(0, width - cell_len(clean))
+        return clean + (" " * pad)
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        width = max(36, options.max_width)
+        muted = str(self.colors.get("muted") or "#7a7a7a")
+        border = str(self.colors.get("border") or "#444444")
+        add_bg = str(self.colors.get("diff_add_bg") or "#152530")
+        add_fg = str(self.colors.get("diff_add_fg") or "#7fb5d4")
+        del_bg = str(self.colors.get("diff_del_bg") or "#2b171f")
+        del_fg = str(self.colors.get("diff_del_fg") or "#d47f8d")
+
+        hdr = Text()
+        hdr.append("← ", style=muted)
+        hdr.append(self.title, style=f"bold {muted}")
+        yield hdr
+
+        rows = self._build_rows()
+        if not rows:
+            yield Text("  (no changes)", style=muted)
+            return
+
+        shown = rows[: self.max_rows]
+        use_split = self.diff_style == "split" and width >= 76
+
+        if use_split:
+            col_w = (width - 2) // 2
+            num_w = 4
+            code_w = max(8, col_w - num_w - 3)
+            for l_no, l_k, l_txt, r_no, r_k, r_txt in shown:
+                if l_k == "sep":
+                    sep_line = Text("  " + "·" * 3, style=border)
+                    yield sep_line
+                    continue
+                line = Text(no_wrap=True)
+                # Left column
+                l_bg = f" on {del_bg}" if l_k == "-" else ""
+                l_no_s = f"{l_no:>{num_w}} " if l_no is not None else " " * (num_w + 1)
+                l_mk = f"{l_k} " if l_k in ("-", " ") else "  "
+                l_code = self._fit_cell(l_txt, code_w)
+                line.append(l_no_s, style=f"{muted}{l_bg}")
+                line.append(l_mk, style=f"{del_fg}{l_bg}" if l_k == "-" else f"{muted}{l_bg}")
+                line.append(l_code, style=l_bg.strip() if l_bg else (muted if l_k == "empty" else ""))
+
+                line.append("  ")
+
+                # Right column
+                r_bg = f" on {add_bg}" if r_k == "+" else ""
+                r_no_s = f"{r_no:>{num_w}} " if r_no is not None else " " * (num_w + 1)
+                r_mk = f"{r_k} " if r_k in ("+", " ") else "  "
+                r_code = self._fit_cell(r_txt, code_w)
+                line.append(r_no_s, style=f"{muted}{r_bg}")
+                line.append(r_mk, style=f"{add_fg}{r_bg}" if r_k == "+" else f"{muted}{r_bg}")
+                line.append(r_code, style=r_bg.strip() if r_bg else (muted if r_k == "empty" else ""))
+                yield line
+        else:
+            num_w = 4
+            code_w = max(12, width - num_w - 4)
+            for l_no, l_k, l_txt, r_no, r_k, r_txt in shown:
+                if l_k == "sep":
+                    yield Text("  ···", style=border)
+                    continue
+                if l_k == "-":
+                    ln = Text(no_wrap=True)
+                    ln.append(f"{l_no:>{num_w}} ", style=f"{muted} on {del_bg}")
+                    ln.append("- ", style=f"{del_fg} on {del_bg}")
+                    ln.append(self._fit_cell(l_txt, code_w), style=f"on {del_bg}")
+                    yield ln
+                if r_k == "+":
+                    ln = Text(no_wrap=True)
+                    ln.append(f"{r_no:>{num_w}} ", style=f"{muted} on {add_bg}")
+                    ln.append("+ ", style=f"{add_fg} on {add_bg}")
+                    ln.append(self._fit_cell(r_txt, code_w), style=f"on {add_bg}")
+                    yield ln
+                if l_k == " " and r_k == " ":
+                    ln = Text(no_wrap=True)
+                    ln.append(f"{r_no:>{num_w}}   ", style=muted)
+                    ln.append(self._fit_cell(r_txt, code_w), style="")
+                    yield ln
+
+        if len(rows) > self.max_rows:
+            yield Text(f"  … ({len(rows) - self.max_rows} more diff lines)", style=muted)
 
 
 TOOL_DEFINITIONS = [
@@ -4176,6 +4434,32 @@ TOOL_DEFINITIONS = [
                     }
                 },
                 "required": ["tasks"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_execution_mode",
+            "description": (
+                "When AUTO execution mode is active, switch the active sub-mode between 'plan' (read-only analysis "
+                "and planning), 'build' (file edits and shell commands), and 'default' (balanced general assistance) "
+                "as needed."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["default", "build", "plan"],
+                        "description": "Target mode to switch into.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Brief 1-sentence reason for switching modes.",
+                    },
+                },
+                "required": ["mode"],
             },
         },
     },
@@ -4559,8 +4843,8 @@ def apply_thinking_payload(provider: str, model: str, level: str, payload: Dict[
 class LocalAICLI:
     def __init__(self) -> None:
         seed_defaults()
-        self.console = Console()
         self.config = Config.load()
+        self.console = Console(theme=self._rich_theme())
         PLUGIN_REGISTRY.bind_cli(self)
         PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
         MCP_MANAGER.reload()
@@ -4578,6 +4862,7 @@ class LocalAICLI:
         self.session_id = datetime.now().strftime("session-%Y%m%d-%H%M%S")
         self.session_name = "default"
         self.pending_images: List[Dict[str, Any]] = []
+        self._auto_resolved_mode: str = "default"
         self._last_nav_hits: List[Tuple[int, int, str]] = []
         self._tab_scroll_offset: int = 0
         self._last_split_hits: List[Tuple[int, int, int, int, int]] = []
@@ -4667,6 +4952,104 @@ class LocalAICLI:
     def _box_style(self) -> Any:
         return BOX_STYLES.get(self.layout.get("panel_box", "rounded"), ROUNDED)
 
+    def _border_color(self) -> str:
+        return str(self.colors.get("border") or "#444444")
+
+    def _muted_color(self) -> str:
+        return str(self.colors.get("muted") or "#7a7a7a")
+
+    def _table_box(self) -> Any:
+        return TABLE_BOX_STYLES.get(self.layout.get("table_box", "rounded"), ROUNDED)
+
+    def _rule(self, title: str = "") -> Rule:
+        return Rule(title, style=self._border_color())
+
+    def _rich_theme(self) -> RichTheme:
+        c = self.colors
+        bdr = self._border_color()
+        return RichTheme(
+            {
+                "rule.line": bdr,
+                "markdown.hr": bdr,
+                "markdown.table.border": bdr,
+                "markdown.table.header": "bold",
+                "markdown.h1": f"bold {c['accent']}",
+                "markdown.h2": f"bold {c['user']}",
+                "markdown.h3": "bold",
+                "markdown.link": c["user"],
+                "markdown.link_url": self._muted_color(),
+                "markdown.code": f"{c['grad_start']} on #1b1b1e",
+                "markdown.item.bullet": self._muted_color(),
+                "markdown.item.number": self._muted_color(),
+            }
+        )
+
+    def _markdown(self, text: str) -> ThuleMarkdown:
+        ThuleTableElement.border_style = self._border_color()
+        ThuleTableElement.box_style = self._table_box()
+        return ThuleMarkdown(text)
+
+    def _render_diff_block(self, title: str, old_text: str, new_text: str, max_rows: int = 80) -> SplitDiffRenderable:
+        return SplitDiffRenderable(
+            title=title,
+            old_text=old_text,
+            new_text=new_text,
+            colors=self.colors,
+            diff_style=self.layout.get("diff_style", "split"),
+            max_rows=max_rows,
+        )
+
+    def _effective_execution_mode(self) -> str:
+        raw = str(getattr(self.config, "execution_mode", "default") or "default").lower()
+        if raw == "auto":
+            sub = str(getattr(self, "_auto_resolved_mode", "default") or "default").lower()
+            return sub if sub in ("default", "build", "plan") else "default"
+        return raw if raw in ("default", "build", "plan") else "default"
+
+    @staticmethod
+    def _classify_auto_mode(prompt_text: str) -> str:
+        low = (prompt_text or "").strip().lower()
+        if not low:
+            return "default"
+        plan_hits = (
+            "plan", "design", "architect", "architecture", "audit", "review",
+            "analyze", "analyse", "investigate", "inspect", "read-only", "don't edit",
+            "do not edit", "roadmap", "proposal", "strategy", "how should",
+        )
+        build_hits = (
+            "implement", "build", "fix", "edit", "write", "create", "add ",
+            "update ", "refactor", "delete", "remove ", "modify", "change ",
+            "patch", "install", "run ", "test ", "make ", "convert", "migrate",
+        )
+        has_plan = any(k in low for k in plan_hits)
+        has_build = any(k in low for k in build_hits)
+        if has_plan and not has_build:
+            return "plan"
+        if has_build:
+            return "build"
+        return "default"
+
+    def _cycle_execution_mode(self) -> str:
+        cur = str(getattr(self.config, "execution_mode", "default") or "default").lower()
+        if cur not in EXECUTION_MODES:
+            cur = "default"
+        nxt = EXECUTION_MODES[(EXECUTION_MODES.index(cur) + 1) % len(EXECUTION_MODES)]
+        self.config.execution_mode = nxt
+        self.config.save()
+        return nxt
+
+    def _mode_badge_markup(self) -> str:
+        c = self.colors
+        cur = str(getattr(self.config, "execution_mode", "default") or "default").lower()
+        if cur == "auto":
+            sub = self._effective_execution_mode()
+            return f"[{c['warn']}]auto[/][dim]({sub})[/]"
+        if cur == "build":
+            return f"[{c['accent']}]build[/]"
+        if cur == "plan":
+            return f"[{c['user']}]plan[/]"
+        return "[dim]default[/]"
+
     def _align_renderable(self, renderable: Any, align_mode: Optional[str] = None) -> Any:
         mode = (align_mode or self.layout.get("header_align", "center")).lower()
         if mode == "left":
@@ -4746,7 +5129,7 @@ class LocalAICLI:
         return provider, base_url, api_key, model
 
     def save_session(self) -> None:
-        if not self.messages:
+        if not self.messages and not self.tasks:
             return
         SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         title = "untitled"
@@ -4764,6 +5147,7 @@ class LocalAICLI:
             "model": f"{self.config.provider}:{self.config.model}",
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "messages": self.messages,
+            "roadmap": list(self.tasks),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
         }
@@ -4792,6 +5176,9 @@ class LocalAICLI:
         self.completion_tokens = 0
         self._last_request_prompt_tokens = 0
         self._active_convo: Optional[List[Dict[str, Any]]] = None
+        self.tasks.clear()
+        self._tasks_finalized = False
+        self._step_activity = ""
         if hasattr(self, "checkpoints"):
             self.checkpoints.clear()
 
@@ -4801,6 +5188,15 @@ class LocalAICLI:
         self.session_id = data.get("id", f.stem)
         self.session_name = data.get("name", "default")
         self.messages = list(data.get("messages", []))
+        self.tasks = [
+            {"title": str(t.get("title", "")), "status": str(t.get("status", "pending"))}
+            for t in (data.get("roadmap") or data.get("tasks") or [])
+            if isinstance(t, dict) and str(t.get("title", "")).strip()
+        ]
+        self._tasks_finalized = bool(self.tasks) and all(
+            t.get("status") in ("done", "skipped", "failed") for t in self.tasks
+        )
+        self._step_activity = ""
         self.prompt_tokens = data.get("prompt_tokens", 0)
         self.completion_tokens = data.get("completion_tokens", 0)
         self._last_request_prompt_tokens = self.estimate_convo_tokens(self.messages)
@@ -4812,11 +5208,11 @@ class LocalAICLI:
             content = (m.get("content") or "").strip()
             if role == "user" and content:
                 if self.chat_items:
-                    self.chat_items.append(Rule(style="dim"))
+                    self.chat_items.append(self._rule())
                 self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
             elif role == "assistant" and content:
                 self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
-                self.chat_items.append(Markdown(content))
+                self.chat_items.append(self._markdown(content))
         saved_model = data.get("model", "")
         if saved_model:
             if ":" in saved_model:
@@ -5019,8 +5415,8 @@ class LocalAICLI:
             c_title_w = max(20, inner_cols_w - c_turns_w - c_time_w - c_model_w)
 
             table = Table(
-                box=ROUNDED,
-                border_style=self.colors["accent"],
+                box=self._table_box(),
+                border_style=self._border_color(),
                 header_style="bold",
                 expand=False,
                 padding=(0, 1),
@@ -5685,8 +6081,8 @@ class LocalAICLI:
             self.render_startup_banner()
 
             table = Table(
-                box=ROUNDED,
-                border_style=self.colors["accent"],
+                box=self._table_box(),
+                border_style=self._border_color(),
                 header_style="bold",
                 expand=False,
                 padding=(0, 1),
@@ -5966,7 +6362,7 @@ class LocalAICLI:
                 line.truncate(w, overflow="ellipsis")
                 self.console.print(line)
             if ly.get("header_rule", "line") != "none":
-                self.console.print(Rule(style="dim"))
+                self.console.print(self._rule())
             return
 
         sep = str(ly.get("tab_separator", "   "))
@@ -6054,7 +6450,7 @@ class LocalAICLI:
             self.console.print(self._align_renderable(meta, align_mode))
 
         if show_rule:
-            self.console.print(Rule(style="dim"))
+            self.console.print(self._rule())
 
     def switch_tab(self, direction: int) -> None:
         all_tabs = get_all_tabs()
@@ -6140,11 +6536,22 @@ class LocalAICLI:
         )
 
     def show_git_diff(self) -> None:
-        res = subprocess.run(["git", "diff"], capture_output=True, text=True)
-        diff_txt = res.stdout.strip() if res.returncode == 0 else ""
-        if not diff_txt and self.checkpoints:
-            cp_diffs: List[str] = []
+        res = subprocess.run(["git", "diff", "--name-only"], capture_output=True, text=True)
+        changed_files = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
+        if changed_files:
+            for rel in changed_files[:8]:
+                old_res = subprocess.run(["git", "show", f"HEAD:{rel}"], capture_output=True, text=True)
+                old_txt = old_res.stdout if old_res.returncode == 0 else ""
+                cur_p = (Path.cwd() / rel).resolve()
+                new_txt = cur_p.read_text(errors="replace") if cur_p.is_file() else ""
+                self.chat_items.append(self._render_diff_block(f"Diff {rel}", old_txt, new_txt, max_rows=100))
+            if len(changed_files) > 8:
+                self.chat_items.append(f"[dim]… and {len(changed_files) - 8} more modified file(s).[/]")
+            return
+
+        if self.checkpoints:
             seen_paths: set[str] = set()
+            rendered_any = False
             for cp in self.checkpoints:
                 rel = cp["path"]
                 if rel in seen_paths:
@@ -6153,28 +6560,14 @@ class LocalAICLI:
                 old_txt = Path(cp["snapshot"]).read_text(errors="replace") if cp.get("existed") and Path(cp["snapshot"]).exists() else ""
                 cur_p = (Path.cwd() / rel).resolve()
                 new_txt = cur_p.read_text(errors="replace") if cur_p.is_file() else ""
-                u = format_unified_diff(old_txt, new_txt, rel)
-                if u.strip():
-                    cp_diffs.append(u)
-            diff_txt = "\n".join(cp_diffs).strip()
-        if not diff_txt:
-            msg = "[dim]Working tree clean (no unstaged git diff or session file diffs).[/]" if res.returncode == 0 else "[dim]Not a git repository and no session file checkpoints recorded.[/]"
-            self.chat_items.append(msg)
-            return
-        styled: List[str] = ["[bold]git diff[/]"]
-        for line in diff_txt.splitlines()[:120]:
-            esc = line.replace("[", "\\[")
-            if line.startswith("+++") or line.startswith("---"):
-                styled.append(f"[bold]{esc}[/]")
-            elif line.startswith("@@"):
-                styled.append(f"[cyan]{esc}[/]")
-            elif line.startswith("+"):
-                styled.append(f"[green]{esc}[/]")
-            elif line.startswith("-"):
-                styled.append(f"[red]{esc}[/]")
-            else:
-                styled.append(f"[dim]{esc}[/]")
-        self.chat_items.append("\n".join(styled))
+                if old_txt != new_txt:
+                    self.chat_items.append(self._render_diff_block(f"Diff {rel}", old_txt, new_txt, max_rows=100))
+                    rendered_any = True
+            if rendered_any:
+                return
+
+        msg = "[dim]Working tree clean (no unstaged git diff or session file diffs).[/]" if res.returncode == 0 else "[dim]Not a git repository and no session file checkpoints recorded.[/]"
+        self.chat_items.append(msg)
 
     def show_git_status(self) -> None:
         st = subprocess.run(["git", "status", "-sb"], capture_output=True, text=True)
@@ -6361,12 +6754,12 @@ class LocalAICLI:
             return
         chosen = files[idx]
         self.chat_items.append(f"[{self.colors['grad_start']}]artifact: {chosen.name}[/]")
-        self.chat_items.append(Markdown(chosen.read_text()))
+        self.chat_items.append(self._markdown(chosen.read_text()))
 
     async def ask_btw_side_question(self, question: str) -> None:
         if not question.strip():
             if self.chat_items:
-                self.chat_items.append(Rule(style="dim"))
+                self.chat_items.append(self._rule())
             self.chat_items.append("[dim]Usage: /btw <quick side question>[/]")
             return
         agents, _ = load_agents_and_workflows()
@@ -6392,7 +6785,7 @@ class LocalAICLI:
                 ans = r.json()["choices"][0]["message"]["content"].strip()
                 ans = re.sub(r"<think>.*?</think>|<\|channel>thought.*?<channel\|>", "", ans, flags=re.DOTALL).strip()
                 self.chat_items.append(f"[dim][btw] {question}[/]")
-                self.chat_items.append(Markdown(ans))
+                self.chat_items.append(self._markdown(ans))
         except Exception as exc:
             self.chat_items.append(f"[{self.colors['err']}]/btw error: {exc}[/]")
 
@@ -6403,7 +6796,7 @@ class LocalAICLI:
             ("/plugins", "List and reload installed Python plugins"),
         ("/connect", "Open endpoint & provider landing setup"),
             ("/models", "Switch / discover available models from endpoint"),
-            ("/mode", f"Toggle Plan vs Build mode (current: {self.config.execution_mode.upper()})"),
+            ("/mode", f"Switch execution mode: auto/default/build/plan (current: {self.config.execution_mode.upper()})"),
             ("/diff", "Show unstaged git diff in chat"),
             ("/git", "Show git branch, status, and recent commits"),
             ("/commit", "Generate AI commit message and commit changes"),
@@ -6412,7 +6805,8 @@ class LocalAICLI:
             ("/copy", "Copy last assistant response to clipboard"),
             ("/artifacts", "Review generated Markdown artifacts (plans/reviews)"),
             ("/rewind", "Rewind file edits to a saved checkpoint"),
-            ("/tasks", "View current agent task checklist"),
+            ("/roadmap", "View/manage per-session roadmap"),
+            ("/tasks", "Alias for /roadmap"),
             ("/hooks", "Inspect lifecycle hooks (hooks.json)"),
             ("/sessions", "Browse and resume saved sessions"),
             ("/new", "Start a new clean session"),
@@ -6420,7 +6814,7 @@ class LocalAICLI:
             ("/redo", "Redo previously undone turn"),
             ("/compact", "Summarize older turns to compact context"),
             ("/ref", f"Toggle AI docs & skills lookup (current: {'ON' if self.config.auto_docs_skills else 'OFF'})"),
-            ("/theme", f"Switch theme (current: {self.config.theme})"),
+            ("/theme", f"Theme studio & editor (current: {self.config.theme})"),
             ("/init", "Generate AGENTS.md project context in current directory"),
             ("/export", "Export current conversation to Markdown"),
             ("/editor", "Compose multi-line prompt in $EDITOR"),
@@ -6619,14 +7013,183 @@ class LocalAICLI:
     def switch_theme_picker(self) -> None:
         themes = load_themes()
         names = list(themes.keys())
+        options: List[str] = []
+        for n in names:
+            th = themes[n]
+            cur_tag = " (current)" if n == self.config.theme else ""
+            d_style = sanitize_layout(th.get("layout")).get("diff_style", "split")
+            options.append(f"{n:<14}{cur_tag:<10}  accent:{th.get('accent','')}  diff:{d_style}")
+        options.append(f"⚙ Edit Current Theme ({self.config.theme})")
+        options.append("+ Create / Clone New Theme")
         idx = self.select_menu(
-            "Select Theme:",
-            [f"{n} {'(current)' if n == self.config.theme else ''}".strip() for n in names],
+            "Themes & Studio (/theme):",
+            options,
             header_fn=self.render_header,
         )
-        if idx >= 0:
+        if idx < 0:
+            return
+        if idx < len(names):
             self.config.theme = names[idx]
             self.config.save()
+            self.console = Console(theme=self._rich_theme())
+            self._invalidate_prompt_screen()
+        elif idx == len(names):
+            self.open_theme_editor(self.config.theme)
+        else:
+            base = self.config.theme
+            new_name = self._prompt_line_field("New theme slug", f"{base}-custom")
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (new_name or "").strip()).strip("-").lower()
+            if slug:
+                themes = load_themes()
+                src = dict(themes.get(base, DEFAULT_THEME))
+                src["name"] = slug
+                src["layout"] = sanitize_layout(src.get("layout"))
+                THEMES_DIR.mkdir(parents=True, exist_ok=True)
+                (THEMES_DIR / f"{slug}.json").write_text(json.dumps(src, indent=2))
+                self.config.theme = slug
+                self.config.save()
+                self.open_theme_editor(slug)
+
+    def open_theme_editor(self, theme_name: Optional[str] = None) -> None:
+        themes = load_themes()
+        target_name = theme_name or self.config.theme
+        working = dict(themes.get(target_name, DEFAULT_THEME))
+        working["name"] = target_name
+        ly = sanitize_layout(working.get("layout"))
+        working["layout"] = ly
+
+        color_keys = [
+            ("accent", "Primary accent"),
+            ("user", "User / secondary accent"),
+            ("ok", "Success / done"),
+            ("warn", "Warning / in-progress"),
+            ("err", "Error / failure"),
+            ("grad_start", "Logo gradient start"),
+            ("grad_end", "Logo gradient end"),
+            ("border", "Divider & table border grey"),
+            ("muted", "Muted / dim text"),
+            ("diff_add_bg", "Diff added line background"),
+            ("diff_add_fg", "Diff added marker foreground"),
+            ("diff_del_bg", "Diff removed line background"),
+            ("diff_del_fg", "Diff removed marker foreground"),
+        ]
+        cycle_choices = {
+            "header_style": ["default", "antigravity"],
+            "header_align": ["left", "center", "right"],
+            "header_rule": ["line", "none"],
+            "prompt_rule": ["line", "none"],
+            "meta_position": ["below", "top", "hidden"],
+            "chat_style": ["default", "cli"],
+            "panel_box": ["rounded", "heavy", "double", "square", "minimal", "none"],
+            "table_box": ["rounded", "simple", "minimal", "horizontals"],
+            "split_mode": ["horizontal", "vertical", "inspector_only"],
+            "diff_style": ["split", "unified"],
+            "tab_separator": ["   ", " · ", " | "],
+            "prompt_prefix": ["> ", "❯ ", "λ ", "┃ "],
+        }
+        layout_keys = [
+            "diff_style",
+            "header_style",
+            "header_align",
+            "header_rule",
+            "prompt_rule",
+            "prompt_prefix",
+            "tab_separator",
+            "meta_position",
+            "chat_style",
+            "panel_box",
+            "table_box",
+            "split_mode",
+            "split_ratio",
+            "compact_logo",
+        ]
+
+        while True:
+            menu_items: List[str] = []
+            actions: List[Tuple[str, str]] = []
+
+            for k, desc in color_keys:
+                val = str(working.get(k, DEFAULT_THEME.get(k, "#7a7a7a")))
+                menu_items.append(f"[color] {k:<14} = {val:<9}  ({desc})")
+                actions.append(("color", k))
+
+            for lk in layout_keys:
+                lval = ly.get(lk)
+                menu_items.append(f"[layout] {lk:<14} = {repr(lval)}")
+                actions.append(("layout", lk))
+
+            menu_items.append("★ Desaturate All Palette Colors (-20%)")
+            actions.append(("action", "desaturate"))
+            menu_items.append("✓ Save & Apply Theme")
+            actions.append(("action", "save"))
+            menu_items.append("✓ Save As New Theme...")
+            actions.append(("action", "save_as"))
+            menu_items.append("↺ Reset to Defaults")
+            actions.append(("action", "reset"))
+
+            pick = self.select_menu(
+                f"Theme Editor — {working['name']} (Enter to edit, Esc to exit):",
+                menu_items,
+                header_fn=self.render_header,
+            )
+            if pick < 0:
+                break
+
+            kind, key = actions[pick]
+            if kind == "color":
+                cur_hex = str(working.get(key, "#7a7a7a"))
+                entered = self._prompt_line_field(f"Hex color for '{key}' (#rrggbb)", cur_hex)
+                if entered and re.match(r"^#[0-9a-fA-F]{6}$", entered.strip()):
+                    working[key] = entered.strip().lower()
+            elif kind == "layout":
+                if key == "compact_logo":
+                    ly["compact_logo"] = not bool(ly.get("compact_logo", False))
+                elif key == "split_ratio":
+                    cur_r = str(ly.get("split_ratio", 0.36))
+                    entered = self._prompt_line_field("Split ratio (0.20 .. 0.65)", cur_r)
+                    try:
+                        ly["split_ratio"] = max(0.20, min(0.65, round(float(entered), 2)))
+                    except Exception:
+                        pass
+                elif key in cycle_choices:
+                    opts = cycle_choices[key]
+                    cur_v = ly.get(key)
+                    next_i = (opts.index(cur_v) + 1) % len(opts) if cur_v in opts else 0
+                    ly[key] = opts[next_i]
+            elif kind == "action":
+                if key == "desaturate":
+                    for ck, _ in color_keys:
+                        if ck in working:
+                            working[ck] = _desaturate_hex(str(working[ck]), 0.20)
+                elif key == "reset":
+                    working = {**DEFAULT_THEME, "name": working["name"], "layout": DEFAULT_LAYOUT.copy()}
+                    ly = working["layout"]
+                elif key == "save":
+                    THEMES_DIR.mkdir(parents=True, exist_ok=True)
+                    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", working["name"]).strip("-").lower() or "custom"
+                    working["name"] = slug
+                    working["layout"] = sanitize_layout(ly)
+                    (THEMES_DIR / f"{slug}.json").write_text(json.dumps(working, indent=2))
+                    self.config.theme = slug
+                    self.config.save()
+                    self.console = Console(theme=self._rich_theme())
+                    self._invalidate_prompt_screen()
+                    self.chat_items.append(f"[{self.colors['ok']}]Saved & applied theme '{slug}'.[/]")
+                    break
+                elif key == "save_as":
+                    new_n = self._prompt_line_field("Save theme as", f"{working['name']}-v2")
+                    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (new_n or "").strip()).strip("-").lower()
+                    if slug:
+                        THEMES_DIR.mkdir(parents=True, exist_ok=True)
+                        working["name"] = slug
+                        working["layout"] = sanitize_layout(ly)
+                        (THEMES_DIR / f"{slug}.json").write_text(json.dumps(working, indent=2))
+                        self.config.theme = slug
+                        self.config.save()
+                        self.console = Console(theme=self._rich_theme())
+                        self._invalidate_prompt_screen()
+                        self.chat_items.append(f"[{self.colors['ok']}]Saved & applied theme '{slug}'.[/]")
+                        break
 
     def browse_sessions(self) -> None:
         self.select_session_menu(header_fn=self.render_header, centered=True, title="Resume Saved Session (/sessions):")
@@ -7041,7 +7604,7 @@ class LocalAICLI:
 
         all_cmds = self._all_slash_commands()
         builtin_set = {c for c, _ in self.SLASH_COMMANDS} | {
-            "/mode", "/artifacts", "/rewind", "/tasks", "/hooks", "/btw", "/redo", "/plugins", "/generate", "/docs"
+            "/mode", "/roadmap", "/artifacts", "/rewind", "/tasks", "/hooks", "/btw", "/redo", "/plugins", "/generate", "/docs"
         }
         plugin_set = set(PLUGIN_REGISTRY.commands.keys())
 
@@ -7125,8 +7688,8 @@ class LocalAICLI:
             c3_w = max(24, avail_w - c1_w - c2_w)
 
             table = Table(
-                box=ROUNDED,
-                border_style=self.colors["accent"],
+                box=self._table_box(),
+                border_style=self._border_color(),
                 header_style="bold",
                 expand=False,
                 padding=(0, 1),
@@ -7282,8 +7845,8 @@ class LocalAICLI:
             body = Group(*visible) if visible else Text("No changelog entries.", style="dim")
             panel = Panel(
                 body,
-                box=ROUNDED,
-                border_style=self.colors["accent"],
+                box=self._table_box(),
+                border_style=self._border_color(),
                 width=panel_w,
                 padding=(0, 2),
             )
@@ -7335,7 +7898,7 @@ class LocalAICLI:
                 + ", then continue with your corrected/refined answer."
             )
             if self.chat_items:
-                self.chat_items.append(Rule(style="dim"))
+                self.chat_items.append(self._rule())
             self.chat_items.append(f"[bold {self.colors['warn']}]⟳ /nudge[/] [dim]{hint or 'second-guessing previous step...'}[/]")
             self.render_prompt_view("", 0)
             asyncio.run(self._run_prompt_interruptible(nudge_prompt, is_continuation=True))
@@ -7489,7 +8052,7 @@ class LocalAICLI:
             PLUGIN_REGISTRY.reload(self.config.disabled_plugins)
             if not PLUGIN_REGISTRY.plugins:
                 if self.chat_items:
-                    self.chat_items.append(Rule(style="dim"))
+                    self.chat_items.append(self._rule())
                 self.chat_items.append(
                     f"[dim]No plugins installed in {PLUGINS_DIR} or .thule/Plugins. "
                     f"Open Settings -> Plugin Store or run /plugins store.[/]"
@@ -7864,9 +8427,16 @@ class LocalAICLI:
                 self.chat_items.append(f"[{self.colors['warn']}]Cleared always-allow rules.[/]")
             return True
         if cmd == "/mode":
-            self.config.execution_mode = "plan" if self.config.execution_mode == "build" else "build"
-            self.config.save()
-            self.chat_items.append(f"[{self.colors['ok']}]Execution mode: {self.config.execution_mode.upper()}[/]")
+            arg_m = text[len(cmd):].strip().lower()
+            if arg_m in EXECUTION_MODES:
+                self.config.execution_mode = arg_m
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Execution mode: {arg_m.upper()}[/]")
+            elif arg_m:
+                self.chat_items.append(f"[{self.colors['err']}]Unknown mode '{arg_m}'. Choose: {', '.join(EXECUTION_MODES)}[/]")
+            else:
+                nxt = self._cycle_execution_mode()
+                self.chat_items.append(f"[{self.colors['ok']}]Execution mode: {nxt.upper()}[/]")
             return True
         if cmd in ("/rewind", "/checkpoints"):
             self.rewind_checkpoint()
@@ -7874,9 +8444,52 @@ class LocalAICLI:
         if cmd == "/artifacts":
             self.browse_artifacts()
             return True
-        if cmd == "/tasks":
+        if cmd in ("/tasks", "/roadmap"):
+            arg_str = text[len(cmd):].strip()
+            if arg_str:
+                sub_parts = arg_str.split(None, 1)
+                sub = sub_parts[0].lower()
+                rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+                if sub == "clear":
+                    self.tasks.clear()
+                    self._tasks_finalized = False
+                    self.save_session()
+                    self.chat_items.append(f"[{self.colors['ok']}]Cleared roadmap for session {self.session_id}.[/]")
+                    return True
+                if sub == "add" and rest:
+                    self.tasks.append({"title": rest, "status": "pending"})
+                    self._tasks_finalized = False
+                    self.save_session()
+                    self.chat_items.append(Group(*self._format_step_checklist_lines(final=False)))
+                    return True
+                status_aliases = {
+                    "done": "done",
+                    "wip": "in_progress",
+                    "in_progress": "in_progress",
+                    "skip": "skipped",
+                    "skipped": "skipped",
+                    "fail": "failed",
+                    "failed": "failed",
+                    "pending": "pending",
+                }
+                if sub in status_aliases and rest.isdigit():
+                    s_idx = int(rest) - 1
+                    if 0 <= s_idx < len(self.tasks):
+                        self.tasks[s_idx]["status"] = status_aliases[sub]
+                        self._tasks_finalized = all(
+                            t.get("status") in ("done", "skipped", "failed") for t in self.tasks
+                        )
+                        self.save_session()
+                        self.chat_items.append(Group(*self._format_step_checklist_lines(final=self._tasks_finalized)))
+                        return True
+                    self.chat_items.append(f"[{self.colors['err']}]Step #{rest} out of range (1..{len(self.tasks)}).[/]")
+                    return True
+                self.chat_items.append(
+                    "[dim]Usage: /roadmap | /roadmap add <step> | /roadmap done|wip|skip|fail|pending <#> | /roadmap clear[/]"
+                )
+                return True
             if not self.tasks:
-                self.chat_items.append("[dim]No active tasks tracked yet.[/]")
+                self.chat_items.append("[dim]No roadmap steps in this session yet. Use /roadmap add <step> or ask the model to plan.[/]")
             else:
                 self.chat_items.append(Group(*self._format_step_checklist_lines(final=True)))
             return True
@@ -7980,7 +8593,17 @@ class LocalAICLI:
                 self.browse_sessions()
             return True
         if cmd == "/theme":
-            self.switch_theme_picker()
+            targ = text[len(cmd):].strip().lower()
+            if targ == "edit":
+                self.open_theme_editor(self.config.theme)
+            elif targ and targ in load_themes():
+                self.config.theme = targ
+                self.config.save()
+                self.console = Console(theme=self._rich_theme())
+                self._invalidate_prompt_screen()
+                self.chat_items.append(f"[{self.colors['ok']}]Theme switched to {targ}[/]")
+            else:
+                self.switch_theme_picker()
             return True
         if cmd == "/auto":
             self.config.auto_approve = not self.config.auto_approve
@@ -8043,7 +8666,7 @@ class LocalAICLI:
             draft = self.open_external_editor()
             if draft:
                 if self.chat_items:
-                    self.chat_items.append(Rule(style="dim"))
+                    self.chat_items.append(self._rule())
                 self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {draft}")
                 self.render_prompt_view("", 0)
                 asyncio.run(self._run_prompt_interruptible(draft))
@@ -8086,7 +8709,7 @@ class LocalAICLI:
             rendered = render_skill_body(sk, arg_str, session_id=self.session_id, allow_shell=self.config.auto_approve)
             res_hint = f"\n\nSkill base directory: `{sk.base_dir}` (resources: {', '.join(sk.resources)})" if sk.resources else ""
             if self.chat_items:
-                self.chat_items.append(Rule(style="dim"))
+                self.chat_items.append(self._rule())
             self.chat_items.append(f"[{self.colors['grad_start']}]>[/] /{cname} {arg_str}".strip())
             self.render_prompt_view("", 0)
             prompt_payload = f"[Invoked Skill: @{sk.name}]\n{rendered}{res_hint}"
@@ -8115,7 +8738,7 @@ class LocalAICLI:
             arg_str = text[len(cmd):].strip()
             expanded = custom_cmds[cname].replace("$ARGUMENTS", arg_str)
             if self.chat_items:
-                self.chat_items.append(Rule(style="dim"))
+                self.chat_items.append(self._rule())
             self.chat_items.append(f"[{self.colors['grad_start']}]>[/] /{cname} {arg_str}".strip())
             self.render_prompt_view("", 0)
             asyncio.run(self._run_prompt_interruptible(expanded))
@@ -8152,7 +8775,7 @@ class LocalAICLI:
         ("/compact", "Summarize older turns to compact context"),
         ("/auto", "Toggle auto-approve for file edits & commands"),
         ("/ref", "Toggle AI on-demand docs & skills lookup"),
-        ("/theme", "Switch visual theme"),
+        ("/theme", "Open theme studio & editor"),
         ("/init", "Generate AGENTS.md project context in current directory"),
         ("/export", "Export current conversation to Markdown"),
         ("/editor", "Compose multi-line prompt in $EDITOR"),
@@ -8165,7 +8788,8 @@ class LocalAICLI:
             ("/mode", "Toggle Plan (read-only) vs Build execution mode"),
             ("/artifacts", "Review generated Markdown artifacts"),
             ("/rewind", "Rewind file edits to a saved checkpoint"),
-            ("/tasks", "View current agent task checklist"),
+            ("/roadmap", "View/manage per-session roadmap"),
+            ("/tasks", "Alias for /roadmap"),
             ("/hooks", "Inspect lifecycle hooks"),
             ("/btw", "Ask an ephemeral side question"),
             ("/redo", "Restore last undone turn"),
@@ -8961,7 +9585,7 @@ class LocalAICLI:
             if isinstance(item, dict) and item.get("_tool_activity")
             else item
         )
-        temp_console = Console(width=max(20, width), force_terminal=True, color_system=self.console.color_system)
+        temp_console = Console(width=max(20, width), force_terminal=True, color_system=self.console.color_system, theme=self._rich_theme())
         with temp_console.capture() as cap:
             try:
                 temp_console.print(renderable)
@@ -8970,7 +9594,7 @@ class LocalAICLI:
         return self._normalize_ansi_crlf(cap.get())
 
     def _render_single_line_ansi(self, renderable: Any, width: int) -> str:
-        temp_console = Console(width=max(10, width), force_terminal=True, color_system=self.console.color_system)
+        temp_console = Console(width=max(10, width), force_terminal=True, color_system=self.console.color_system, theme=self._rich_theme())
         with temp_console.capture() as cap:
             temp_console.print(renderable, end="", overflow="crop", no_wrap=True)
         raw = cap.get().replace("\r\n", "\n")
@@ -8987,8 +9611,9 @@ class LocalAICLI:
         cursor_col = 3
         abs_idx = 0
 
+        first_pref = str(self.layout.get("prompt_prefix", "> ") or "> ")
         for l_idx, ln in enumerate(logical_lines):
-            pref = "> " if l_idx == 0 else "· "
+            pref = first_pref if l_idx == 0 else "· "
             row_chars: List[str] = [pref]
             cur_w = cell_len(pref)
             for ch in ln:
@@ -9017,9 +9642,9 @@ class LocalAICLI:
             abs_idx += 1
 
         if not visual_rows:
-            visual_rows = ["> "]
+            visual_rows = [first_pref]
             cursor_row = 0
-            cursor_col = 3
+            cursor_col = cell_len(first_pref) + 1
 
         if max_rows > 0 and len(visual_rows) > max_rows:
             win_start = max(0, min(cursor_row - max_rows + 1, len(visual_rows) - max_rows))
@@ -9064,7 +9689,7 @@ class LocalAICLI:
                 ac_lines.append(self._render_single_line_ansi(t, row_w))
 
         # 3. Rule + status line
-        rule_line = self._render_single_line_ansi(Rule(style="dim"), width)
+        rule_line = self._render_single_line_ansi(self._rule(), width)
         cwd_short = Path.cwd().name
         git_info = get_git_summary()
         git_seg = f" ({git_info})" if git_info else ""
@@ -9075,8 +9700,13 @@ class LocalAICLI:
             ctx_badge = f"[bold {self.colors['warn']}]ctx:{ctx_pct}% (!)[/]"
         else:
             ctx_badge = f"[dim]ctx:{ctx_pct}%[/]"
+        mode_badge = self._mode_badge_markup()
+        roadmap_seg = ""
+        if self.tasks:
+            done_r = sum(1 for t in self.tasks if t.get("status") == "done")
+            roadmap_seg = f"[dim] · roadmap:{done_r}/{len(self.tasks)}[/]"
         status_text = Text.from_markup(
-            f"[dim]{cwd_short}{git_seg} | [/]{ctx_badge}[dim] | / commands · @ files · Shift+Enter newline · Esc interrupt[/]"
+            f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
         )
         status_text.truncate(row_w, overflow="ellipsis")
         status_line = self._render_single_line_ansi(status_text, row_w)
@@ -9103,7 +9733,7 @@ class LocalAICLI:
         stream_rendered: List[str] = []
         stream_budget = max(0, above_budget - len(sp_rendered))
         if self._streaming_block is not None and stream_budget > 0:
-            temp_console = Console(width=width, force_terminal=True, color_system=self.console.color_system)
+            temp_console = Console(width=width, force_terminal=True, color_system=self.console.color_system, theme=self._rich_theme())
             with temp_console.capture() as cap:
                 temp_console.print(self._streaming_block)
             s_raw = cap.get().replace("\r\n", "\n").splitlines()
@@ -9281,9 +9911,8 @@ class LocalAICLI:
                     cursor = len(buf)
                     self._update_input(prev_buf, buf, cursor)
             elif key == "SHIFT_TAB":
-                self.config.execution_mode = "plan" if self.config.execution_mode == "build" else "build"
-                self.config.save()
-                self.chat_items.append(f"[{self.colors['ok']}]Switched to {self.config.execution_mode.upper()} mode[/]")
+                nxt = self._cycle_execution_mode()
+                self.chat_items.append(f"[{self.colors['ok']}]Switched to {nxt.upper()} mode[/]")
                 self.render_prompt_view(buf, cursor)
             elif key == "CTRL_X":
                 chord = read_key()
@@ -9374,7 +10003,7 @@ class LocalAICLI:
                     continue
 
                 if self.chat_items:
-                    self.chat_items.append(Rule(style="dim"))
+                    self.chat_items.append(self._rule())
                 self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {text}")
                 self.render_prompt_view("", 0)
                 asyncio.run(self._run_prompt_interruptible(text))
@@ -9485,7 +10114,16 @@ class LocalAICLI:
         ]
         if web_policy_block:
             parts.append(web_policy_block)
-        if self.config.execution_mode == "plan":
+        if self.config.execution_mode == "auto":
+            eff_mode = self._effective_execution_mode()
+            parts.append(
+                f"\n--- AUTO MODE ACTIVE (current sub-mode: {eff_mode.upper()}) ---\n"
+                "You are in AUTO execution mode, which switches between 'plan' (read-only analysis/planning), "
+                "'build' (file edits and shell commands), and 'default' (balanced). "
+                "Call `set_execution_mode(mode='plan'|'build'|'default', reason='...')` whenever the task "
+                "requires switching between planning and building."
+            )
+        if self._effective_execution_mode() == "plan":
             parts.append(
                 "\n--- PLAN MODE ACTIVE (READ-ONLY) ---\n"
                 "You are currently in PLAN mode. File edits, file writes, and shell commands are disabled. "
@@ -9745,8 +10383,25 @@ class LocalAICLI:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ignore_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build"}
 
-        if self.config.execution_mode == "plan" and fn_name in ("edit_file", "write_file", "run_shell_command"):
+        if self._effective_execution_mode() == "plan" and fn_name in ("edit_file", "fuzzy_edit_file", "write_file", "run_shell_command"):
+            if self.config.execution_mode == "auto":
+                return (
+                    f"Blocked: '{fn_name}' is disabled while AUTO mode is in PLAN sub-mode. "
+                    "Call `set_execution_mode(mode='build', reason='...')` first if you are ready to implement."
+                )
             return f"Blocked: '{fn_name}' is disabled in PLAN mode. Save a plan with `create_artifact` or ask user to switch to BUILD mode (Shift+Tab)."
+
+        if fn_name == "set_execution_mode":
+            target_m = str(args.get("mode", "default")).strip().lower()
+            reason = str(args.get("reason", "")).strip()
+            if target_m not in ("default", "build", "plan"):
+                return f"Invalid mode '{target_m}'. Choose 'default', 'build', or 'plan'."
+            if self.config.execution_mode != "auto":
+                return f"Execution mode is pinned to '{self.config.execution_mode}' by the user; not switching."
+            self._auto_resolved_mode = target_m
+            note = f" ({reason})" if reason else ""
+            self.chat_items.append(f"[dim]auto mode → {target_m}{note}[/]")
+            return f"AUTO mode switched sub-mode to '{target_m}'{note}."
 
         allowed, hook_msg = run_lifecycle_hooks("PreToolUse", {"tool_name": fn_name, "tool_input": args, "agent": agent_label})
         if not allowed:
@@ -10048,7 +10703,7 @@ class LocalAICLI:
             self.record_checkpoint(rel, True, current)
             fp.write_text(updated)
             self._maybe_auto_commit(rel, "fuzzy-edit")
-            self.chat_items.append(f"[{self.colors['ok']}]fuzzy-edited {rel}[/] [dim]({match_note})[/]\n{diff_str}")
+            self.chat_items.append(self._render_diff_block(f"Edit {rel} ({match_note})", current, updated))
             append_history({"time": ts, "agent": agent_label, "status": "APPROVED", "cmd": f"fuzzy_edit {rel}", "out": ""})
             run_lifecycle_hooks("PostToolUse", {"tool_name": "fuzzy_edit_file", "path": rel})
             return f"Successfully fuzzy-edited {rel} ({match_note})."
@@ -10081,7 +10736,7 @@ class LocalAICLI:
             self.record_checkpoint(rel, True, current)
             fp.write_text(updated)
             self._maybe_auto_commit(rel, "edit")
-            self.chat_items.append(f"[{self.colors['ok']}]edited {rel}[/]\n{diff_str}")
+            self.chat_items.append(self._render_diff_block(f"Edit {rel}", current, updated))
             append_history({"time": ts, "agent": agent_label, "status": "APPROVED", "cmd": f"edit {rel}", "out": ""})
             run_lifecycle_hooks("PostToolUse", {"tool_name": "edit_file", "path": rel})
             return f"Successfully edited {rel}."
@@ -10117,7 +10772,7 @@ class LocalAICLI:
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(content)
             self._maybe_auto_commit(rel, "write")
-            self.chat_items.append(f"[{self.colors['ok']}]wrote {rel}[/]\n{diff_str}")
+            self.chat_items.append(self._render_diff_block(f"Write {rel}", old, content))
             append_history({"time": ts, "agent": agent_label, "status": "APPROVED", "cmd": f"write {rel}", "out": ""})
             run_lifecycle_hooks("PostToolUse", {"tool_name": "write_file", "path": rel})
             return f"Successfully wrote {rel} ({len(content.splitlines())} lines)."
@@ -10163,6 +10818,7 @@ class LocalAICLI:
                 t["status"] in ("done", "skipped", "failed") for t in self.tasks
             )
             self._tasks_finalized = all_finished
+            self.save_session()
             if all_finished:
                 self.chat_items.append(Group(*self._format_step_checklist_lines(final=True)))
             if self.active_tab == "prompt":
@@ -10445,10 +11101,9 @@ class LocalAICLI:
     # 6. AGENT & WORKFLOW STREAMING EXECUTION ENGINE
     # --------------------------------------------------------------------------
     async def dispatch_prompt(self, user_text: str) -> None:
-        if self._tasks_finalized:
-            self.tasks.clear()
-            self._tasks_finalized = False
         self._step_activity = ""
+        if self.config.execution_mode == "auto":
+            self._auto_resolved_mode = self._classify_auto_mode(user_text)
         ok_prompt, prompt_hook_out = run_lifecycle_hooks("UserPromptSubmit", {"prompt": user_text})
         if not ok_prompt:
             self.chat_items.append(f"[{self.colors['err']}]Blocked by UserPromptSubmit hook: {prompt_hook_out}[/]")
@@ -11201,7 +11856,7 @@ class LocalAICLI:
                                       md_text += "\n~~~"
                                   live_block = Group(
                                       Text.from_markup(f"[{self.colors['grad_start']}]{label}:[/]"),
-                                      Markdown(md_text),
+                                      self._markdown(md_text),
                                   )
                                   self._streaming_block = live_block
                                   now = time.monotonic()
@@ -11387,7 +12042,7 @@ class LocalAICLI:
                     if clean:
                         final_assistant_text = clean
                         self.chat_items.append(f"[{self.colors['grad_start']}]{label}:[/]")
-                        self.chat_items.append(Markdown(clean))
+                        self.chat_items.append(self._markdown(clean))
                         if self.active_tab == "prompt":
                             self.render_prompt_view("", 0)
 
@@ -11487,10 +12142,10 @@ class LocalAICLI:
                         )
                         if halt_res.display is not None:
                             self.chat_items.append(
-                                Markdown(halt_res.display) if isinstance(halt_res.display, str) else halt_res.display
+                                self._markdown(halt_res.display) if isinstance(halt_res.display, str) else halt_res.display
                             )
                         elif halt_res.output:
-                            self.chat_items.append(Markdown(halt_res.output))
+                            self.chat_items.append(self._markdown(halt_res.output))
                         if self.active_tab == "prompt":
                             self.render_prompt_view("", 0)
                         convo.append({"role": "assistant", "content": halt_res.output})
@@ -11747,7 +12402,7 @@ class LocalAICLI:
                             self.chat_items.append(
                                 Group(
                                     Text.from_markup(f"[dim]{self.config.active_name} (paused):[/]"),
-                                    Markdown(clean_partial),
+                                    self._markdown(clean_partial),
                                 )
                             )
                         self.messages.append({"role": "assistant", "content": partial})
@@ -11786,7 +12441,7 @@ class LocalAICLI:
                     self.render_prompt_view(self._live_buf, self._live_cursor)
                 else:
                     if self.chat_items:
-                        self.chat_items.append(Rule(style="dim"))
+                        self.chat_items.append(self._rule())
                     self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {queued_cmd}")
                     current_prompt = queued_cmd
         last_reply = next((str(m.get("content", "")) for m in reversed(self.messages) if m.get("role") == "assistant" and m.get("content")), "")
@@ -11855,7 +12510,7 @@ class LocalAICLI:
             for b in right_blocks:
                 if isinstance(b, str):
                     if b.startswith("#"):
-                        right_renderables.append(Markdown(b))
+                        right_renderables.append(self._markdown(b))
                     else:
                         try:
                             right_renderables.append(Text.from_markup(b))
@@ -11870,7 +12525,7 @@ class LocalAICLI:
                 bar.append(f"◀ {title} [{selected_idx + 1}/{max(1, total)}]: ", style="dim")
                 bar.append(sel_label, style=f"bold {c['accent']}")
                 bar.append(" ▶", style="dim")
-                combined = [bar, Rule(style="dim"), *right_renderables]
+                combined = [bar, self._rule(), *right_renderables]
                 if box_type is None:
                     self.console.print(Padding(Group(*combined), (0, 1)))
                 else:
@@ -11888,7 +12543,7 @@ class LocalAICLI:
                 if box_type is None:
                     self.console.print(Text(f"── {title} ({total}) ──", style=f"bold {c['accent']}"))
                     self.console.print(Group(*left_lines[: max(1, top_h - 2)]))
-                    self.console.print(Rule(style="dim"))
+                    self.console.print(self._rule())
                     self.console.print(Text(f"── {subtitle} ──", style="bold"))
                     self.console.print(Group(*right_renderables))
                 else:
@@ -11909,9 +12564,9 @@ class LocalAICLI:
                 left_t = f"[bold]{title}[/bold] ({total})" if left_panel_override is None else f"[bold]{title}[/bold]"
                 if box_type is None:
                     grid.add_row(
-                        Padding(Group(Text(title if left_panel_override is not None else f"{title} ({total})", style=f"bold {c['accent']}"), Rule(style="dim"), left_body), (0, 1)),
+                        Padding(Group(Text(title if left_panel_override is not None else f"{title} ({total})", style=f"bold {c['accent']}"), self._rule(), left_body), (0, 1)),
                         "",
-                        Padding(Group(Text(subtitle, style="bold"), Rule(style="dim"), *right_renderables), (0, 1)),
+                        Padding(Group(Text(subtitle, style="bold"), self._rule(), *right_renderables), (0, 1)),
                     )
                 else:
                     grid.add_row(
@@ -11923,7 +12578,7 @@ class LocalAICLI:
 
             sys.stdout.write(f"\033[{h - 2};1H\033[K")
             sys.stdout.flush()
-            self.console.print(Rule(style="dim"), end="")
+            self.console.print(self._rule(), end="")
             sys.stdout.write(f"\033[{h - 1};1H\033[K")
             sys.stdout.flush()
             if status_banner:
@@ -12098,18 +12753,18 @@ class LocalAICLI:
         while True:
             left_content = [
                 Text(f"▶ {title}", style=f"bold {c['accent']}"),
-                Rule(style="dim"),
+                self._rule(),
                 Text(prompt_label, style="bold"),
                 Text(f"> {buf}█", style=f"bold {c['grad_start']}"),
             ]
             if hint:
                 left_content.append(Text(f"  ({hint})", style="dim"))
-            left_content.append(Rule(style="dim"))
+            left_content.append(self._rule())
             left_content.append(Text("Enter: confirm   Esc / ^X: cancel", style="dim"))
 
             right_blocks = [
                 f"[bold {c['grad_start']}]{title} Wizard[/]",
-                Rule(style="dim"),
+                self._rule(),
                 f"[bold]Creation Target:[/] {title.replace('NEW ', '')}",
                 "[dim]Type the name slug on the left pane and press Enter.[/]",
                 f"[dim]After naming, the in-pane editor will open on the left to compose instructions.[/]",
@@ -12170,7 +12825,7 @@ class LocalAICLI:
             top_bar.append("  Editor (Thule)  ", style=f"bold black on {c['accent']}")
             top_bar.append(f" {filename} ", style="bold")
             left_content.append(top_bar)
-            left_content.append(Rule(style="dim"))
+            left_content.append(self._rule())
 
             for l_idx in range(scroll_top, min(len(lines), scroll_top + max_edit_rows)):
                 is_active = (l_idx == cur_line)
@@ -12188,7 +12843,7 @@ class LocalAICLI:
             for _ in range(max(0, max_edit_rows - displayed_cnt)):
                 left_content.append(Text("~", style="dim"))
 
-            left_content.append(Rule(style="dim"))
+            left_content.append(self._rule())
             left_content.append(Text(footer_hint[:38], style="dim"))
 
             sub_title, right_blocks = preview_renderer(lines)
@@ -12216,18 +12871,18 @@ class LocalAICLI:
                 while True:
                     prompt_content = [
                         Text("▶ EXIT CONFIRMATION", style=f"bold {c['accent']}"),
-                        Rule(style="dim"),
+                        self._rule(),
                         Text("Save changes before exiting?", style="bold"),
                         "",
                         Text("  [1] Save & Exit", style=f"bold {c['ok']}"),
                         Text("  [2] Exit without saving (Discard)", style=f"bold {c['err']}"),
                         Text("  [3] Cancel (Return to editor)", style=f"bold {c['warn']}"),
-                        Rule(style="dim"),
+                        self._rule(),
                         Text("Choose: 1 (save), 2 (discard), 3 / Esc (cancel)", style="dim"),
                     ]
                     prompt_blocks = [
                         f"[bold {c['grad_start']}]Exit Editor: {filename}[/]",
-                        Rule(style="dim"),
+                        self._rule(),
                         "Choose an exit option:",
                         f"  [{c['ok']}][1] / [y] / [Enter][/]  Save modifications and apply asset.",
                         f"  [{c['err']}][2] / [n] / [d][/]      Discard all changes and exit.",
@@ -12364,7 +13019,7 @@ class LocalAICLI:
                     f"[{'bold ' + self.colors['ok'] if is_act else 'dim'}][{sel['badge']}][/]"
                 )
                 right_blocks.append(f"[dim]{ag.description or 'No description provided.'}[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 right_blocks.append(f"[bold]Binding:[/]   {prov} / [bold]{mod}[/]  [dim]({'override' if (ag.provider or ag.model) else 'inherited'})[/]")
                 right_blocks.append(f"[bold]Endpoint:[/]  [dim]{b_url}[/]")
                 right_blocks.append(f"[bold]Skills:[/]    {', '.join('@' + s for s in ag.skills) if ag.skills else '[dim]none[/]'}")
@@ -12380,7 +13035,7 @@ class LocalAICLI:
                     f"[{'bold ' + self.colors['ok'] if is_act else 'dim'}][{sel['badge']}][/]"
                 )
                 right_blocks.append(f"[dim]{wf.description}[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 right_blocks.append(f"[bold {self.colors['accent']}]Pipeline Execution Stages ({len(wf.steps)})[/]")
                 for s_i, st in enumerate(wf.steps, 1):
                     st_ag = agents.get(st.agent)
@@ -12399,8 +13054,8 @@ class LocalAICLI:
                 right_blocks.append(f"[dim]Path: {sk.path} | Context: {sk.context_mode} | Slash: /{sname}[/]")
                 if sk.resources:
                     right_blocks.append(f"[dim]Resources: {', '.join(sk.resources[:12])}[/]")
-                right_blocks.append(Rule(style="dim"))
-                right_blocks.append(Markdown(sk.body))
+                right_blocks.append(self._rule())
+                right_blocks.append(self._markdown(sk.body))
             else:
                 pslug = sel["name"]
                 pmeta = sel["obj"]
@@ -12412,7 +13067,7 @@ class LocalAICLI:
                     f"[{'bold ' + self.colors['ok'] if is_en else 'dim'}][{'ENABLED' if is_en else 'DISABLED'}][/]"
                 )
                 right_blocks.append(f"[dim]{pmeta.get('description') or 'Custom Python plugin'}[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 right_blocks.append(f"[bold]Path:[/]     [dim]{pmeta.get('path', '')}[/]")
                 right_blocks.append(f"[bold]Tools:[/]    {', '.join(p_tools) if p_tools else '[dim]none[/]'}")
                 right_blocks.append(f"[bold]Commands:[/] {', '.join(p_cmds) if p_cmds else '[dim]none[/]'}")
@@ -12497,7 +13152,7 @@ class LocalAICLI:
                                 parsed_steps.append((cl, "Execute step on context."))
                         blocks: List[Any] = [
                             f"[bold {self.colors['grad_start']}]Workflow Live Preview & Validation[/]",
-                            Rule(style="dim"),
+                            self._rule(),
                         ]
                         if not parsed_steps:
                             blocks.append("[dim]No steps defined yet. Type `<agent>: <instruction>` on the left.[/]")
@@ -12510,7 +13165,7 @@ class LocalAICLI:
                                 v_badge = f"[{self.colors['ok']}]✓ agent:{ag}[/]" if is_valid else f"[{self.colors['err']}]⚠ unknown agent '{ag}'[/]"
                                 blocks.append(f"  [bold]{s_i}.[/] {v_badge}")
                                 blocks.append(f"     [dim]{inst}[/]")
-                        blocks.append(Rule(style="dim"))
+                        blocks.append(self._rule())
                         blocks.append(f"[dim]Available agents: {', '.join(sorted(avail_agents.keys()))}[/]")
                         blocks.append(f"[dim]Press ^O or F2 to write/save. Press ^X or Esc to cancel.[/]")
                         return f"Pipeline Steps: {len(parsed_steps)}", blocks
@@ -12559,14 +13214,14 @@ class LocalAICLI:
                         pr_text = "\n".join(curr_lines).strip()
                         blocks = [
                             f"[bold {self.colors['grad_start']}]Agent Live Specification Preview[/]",
-                            Rule(style="dim"),
+                            self._rule(),
                             f"[bold]Name:[/]        {a_name}",
                             f"[bold]Provider:[/]    {self.config.provider} [dim](inherited)[/]",
                             f"[bold]Model:[/]       {self.config.model} [dim](inherited)[/]",
                             "",
                             f"[bold {self.colors['accent']}]System Instructions ({len(pr_text)} chars)[/]",
                             Panel(pr_text or "(empty prompt)", box=ROUNDED, border_style="dim"),
-                            Rule(style="dim"),
+                            self._rule(),
                             "[dim]Press ^O or F2 to write/save. Press ^X or Esc to cancel.[/]",
                         ]
                         return f"Agent: {a_name}", blocks
@@ -12604,12 +13259,12 @@ class LocalAICLI:
                         sk_text = "\n".join(curr_lines).strip()
                         blocks = [
                             f"[bold {self.colors['grad_start']}]Skill Markdown Preview[/]",
-                            Rule(style="dim"),
+                            self._rule(),
                             f"[bold]Skill Identifier:[/] @{s_name}",
                             f"[bold]Target File:[/]      skills/{s_name}/SKILL.md",
                             "",
-                            Markdown(sk_text),
-                            Rule(style="dim"),
+                            self._markdown(sk_text),
+                            self._rule(),
                             "[dim]Press ^O or F2 to write/save. Press ^X or Esc to cancel.[/]",
                         ]
                         return f"Skill: @{s_name}", blocks
@@ -12700,7 +13355,7 @@ class LocalAICLI:
                     s_ver = cur.server_info.get("version", "")
                     s_nm = cur.server_info.get("name", cur.raw_name)
                     right_blocks.append(f"[dim]Server Info: {s_nm} {s_ver}[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 right_blocks.append(f"[bold]Command:[/]    [dim]{cur.command} {' '.join(cur.args)}[/]")
                 right_blocks.append(f"[bold]Config:[/]     [dim]{cur.source_file or MCP_CONFIG_FILE}[/]")
                 allow_rule = f"mcp:{cur.name}" in self.config.always_allow
@@ -12726,7 +13381,7 @@ class LocalAICLI:
                         right_blocks.append(f"  [dim]... +{len(cur.tools) - 14} more tools[/]")
             else:
                 right_blocks.append(f"[bold {self.colors['grad_start']}]Model Context Protocol (MCP)[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 right_blocks.append(f"Edit [bold]{MCP_CONFIG_FILE}[/] (press [bold]e[/]) to configure Obsidian, Roblox, or any stdio MCP server.")
 
             if MCP_MANAGER.load_errors:
@@ -12816,7 +13471,7 @@ class LocalAICLI:
 
             if view_idx == 0:
                 right_blocks.append(f"[bold {self.colors['grad_start']}]Captured Reasoning & Thought Blocks[/] [dim]({len(self.thoughts)} traces)[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 if not self.thoughts:
                     right_blocks.append("[dim]No <think> or reasoning_content blocks captured in this session yet.[/]")
                     right_blocks.append("[dim]Models like DeepSeek-R1, Qwen3, and Gemma 4 populate traces automatically.[/]")
@@ -12830,7 +13485,7 @@ class LocalAICLI:
                         right_blocks.append(Panel(body[:900], box=ROUNDED, border_style="dim"))
             elif view_idx == 1:
                 right_blocks.append(f"[bold {self.colors['grad_start']}]Context Window & Token Allocation[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 bar_w = 32
                 filled = min(bar_w, int((total_tok / ctx_limit) * bar_w))
                 bar_str = ("█" * filled) + ("░" * (bar_w - filled))
@@ -12849,7 +13504,7 @@ class LocalAICLI:
                 ag = agents.get(self.config.active_name) or AgentDef("default", "", "")
                 sys_txt = self.build_system_prompt(ag, [])
                 right_blocks.append(f"[bold {self.colors['grad_start']}]Active System Prompt & Registered Tools[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
                 tool_names = [t["function"]["name"] for t in get_all_tool_definitions()]
                 right_blocks.append(f"[bold]Tools ({len(tool_names)}):[/] [dim]{', '.join(tool_names)}[/]")
                 right_blocks.append("")
@@ -12859,7 +13514,7 @@ class LocalAICLI:
                 # view_idx == 3: GPU / CPU / RAM Usage
                 hw = get_system_hardware_info()
                 right_blocks.append(f"[bold {self.colors['grad_start']}]System Hardware & Resource Telemetry[/]")
-                right_blocks.append(Rule(style="dim"))
+                right_blocks.append(self._rule())
 
                 # CPU
                 cpu_pct = hw["cpu_percent"]
@@ -13018,7 +13673,7 @@ class LocalAICLI:
                         f"[dim]ID: {sel_s.get('id')} · Updated: {sel_s.get('updated', '')} · "
                         f"Tokens: {sel_s.get('prompt_tokens', 0) + sel_s.get('completion_tokens', 0):,}[/]"
                     )
-                    right_blocks.append(Rule(style="dim"))
+                    right_blocks.append(self._rule())
                     for m in [x for x in msgs if x.get("role") in ("user", "assistant") and x.get("content")][:8]:
                         r_lbl = ">" if m["role"] == "user" else "AI"
                         r_col = self.colors["grad_start"] if m["role"] == "user" else self.colors["grad_end"]
@@ -13039,7 +13694,7 @@ class LocalAICLI:
                     st_col = self.colors["ok"] if st in ("APPROVED", "AUTO") else self.colors["err"]
                     right_blocks.append(f"[bold]{sel_a.get('cmd', '')}[/]  [bold {st_col}][{st}][/]")
                     right_blocks.append(f"[dim]Time: {sel_a.get('time', '')} · Agent: {sel_a.get('agent', 'default')}[/]")
-                    right_blocks.append(Rule(style="dim"))
+                    right_blocks.append(self._rule())
                     right_blocks.append(f"[bold]Always-allowed prefixes:[/] [dim]{', '.join(self.config.always_allow) or 'none'}[/]")
                     right_blocks.append(f"[bold]Session Checkpoints:[/] {len(self.checkpoints)} saved")
                     if sel_a.get("out"):
@@ -13164,11 +13819,11 @@ class LocalAICLI:
                     content = (m.get("content") or "").strip()
                     if role == "user" and content:
                         if self.chat_items:
-                            self.chat_items.append(Rule(style="dim"))
+                            self.chat_items.append(self._rule())
                         self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
                     elif role == "assistant" and content:
                         self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
-                        self.chat_items.append(Markdown(content))
+                        self.chat_items.append(self._markdown(content))
                 self.active_tab = "prompt"
                 return
 
@@ -13229,14 +13884,14 @@ class LocalAICLI:
             left_rows = [(it["label"], i == idx, it["val"]) for i, it in enumerate(items)]
             right_blocks: List[Any] = [
                 f"[bold {self.colors['grad_start']}]{cur['label']}[/]  [dim](config.{cur['key']})[/]",
-                Rule(style="dim"),
+                self._rule(),
                 f"[bold]Current Value:[/]  [{self.colors['grad_end']}]{cur['val']}[/]",
                 f"[bold]Default Value:[/]  [dim]{cur['default']}[/]",
                 "",
                 f"[bold {self.colors['accent']}]Description[/]",
                 cur["desc"],
                 "",
-                Rule(style="dim"),
+                self._rule(),
                 f"[bold]Endpoint Probe:[/] {probe_status}",
                 f"[bold]Config File:[/]    [dim]{CONFIG_FILE}[/]",
             ]
@@ -13467,7 +14122,7 @@ class LocalAICLI:
             if idx == 0:
                 right_blocks: List[Any] = [
                     f"[bold {c['grad_start']}]Tooltip: Manage Plugins[/]",
-                    Rule(style="dim"),
+                    self._rule(),
                     "Install, enable, disable, update, and remove Thule plugins in a dedicated dual-pane manager:",
                     "",
                     f"  [bold {c['accent']}]• Left Pane (Installed Plugins):[/]",
@@ -13479,7 +14134,7 @@ class LocalAICLI:
                     f"  [bold {c['accent']}]• Safe Update System:[/]",
                     "    Updates verify optional SHA-256 checksums and automatically roll back to the previous version if a newly downloaded plugin fails to load.",
                     "",
-                    Rule(style="dim"),
+                    self._rule(),
                     f"[bold]GitHub Store Repo:[/]  [{c['grad_end']}]{repo_disp}[/] [dim]@ {br_disp}[/]",
                     f"[bold]Catalog Status:[/]     [dim]{store_status}[/]",
                     f"[bold]Summary:[/]            {inst_count} installed · {avail_count} available · [{c['warn'] if upd_count else 'dim'}]{upd_count} update(s)[/]",
@@ -13487,7 +14142,7 @@ class LocalAICLI:
             else:
                 right_blocks = [
                     f"[bold {c['grad_start']}]Tooltip: Configure Plugins[/]",
-                    Rule(style="dim"),
+                    self._rule(),
                     "Customize per-plugin settings without editing code or JSON files manually:",
                     "",
                     f"  [bold {c['accent']}]• Live Per-Plugin Settings:[/]",
@@ -13499,7 +14154,7 @@ class LocalAICLI:
                     f"  [bold {c['accent']}]• Safe Defaults & Reset:[/]",
                     "    Press [bold]x[/] to reset a single setting or [bold]R[/] to restore all defaults for a plugin.",
                     "",
-                    Rule(style="dim"),
+                    self._rule(),
                     f"[bold]Configurable Plugins:[/] [{c['ok'] if cfg_count else 'dim'}]{cfg_count} of {inst_count} installed[/]",
                     f"[bold]Config Storage:[/]       [dim]{PLUGIN_CONFIG_FILE}[/]",
                 ]
@@ -13674,7 +14329,7 @@ class LocalAICLI:
             while len(left_lines) < left_max_items:
                 left_lines.append(Text(""))
 
-            left_lines.append(Rule(style="dim"))
+            left_lines.append(self._rule())
             if installed_list:
                 sel_slug, sel_meta = installed_list[left_idx]
                 t_cnt = sum(1 for t in PLUGIN_REGISTRY.tools.values() if t.plugin == sel_slug)
@@ -13745,7 +14400,7 @@ class LocalAICLI:
                 right_lines.append(Text(""))
 
             # Slight section at the bottom of the right hand side: Author + Description
-            right_lines.append(Rule(style="dim"))
+            right_lines.append(self._rule())
             if available_list:
                 sel_av = available_list[right_idx]
                 av_author = str(sel_av.get("author") or "Community")
@@ -13807,7 +14462,7 @@ class LocalAICLI:
             # Footer keycaps
             sys.stdout.write(f"\033[{h - 2};1H\033[K")
             sys.stdout.flush()
-            self.console.print(Rule(style="dim"), end="")
+            self.console.print(self._rule(), end="")
             sys.stdout.write(f"\033[{h - 1};1H\033[K")
             sys.stdout.flush()
             if status_banner:
@@ -14059,7 +14714,7 @@ class LocalAICLI:
                     left_rows = [("(no plugins installed)", True, "EMPTY")]
                     right_blocks: List[Any] = [
                         f"[bold {c['grad_start']}]Tooltip: Configure Plugins[/]",
-                        Rule(style="dim"),
+                        self._rule(),
                         "[dim]Install a plugin first from 'Manage Plugins' to configure its settings here.[/]",
                     ]
                 else:
@@ -14075,7 +14730,7 @@ class LocalAICLI:
                     cur_vals = PLUGIN_REGISTRY.get_all_plugin_settings(sel_slug)
                     right_blocks = [
                         f"[bold {c['grad_start']}]{sel_meta.get('name', sel_slug)}[/]  [dim]v{sel_meta.get('version', '0.1.0')} · by {sel_meta.get('author', 'Unknown')}[/]",
-                        Rule(style="dim"),
+                        self._rule(),
                         str(sel_meta.get("description") or "No description provided."),
                         "",
                         f"[bold {c['accent']}]Configurable Settings ({len(specs)})[/]",
@@ -14172,7 +14827,7 @@ class LocalAICLI:
 
                 right_blocks = [
                     f"[bold {c['grad_start']}]{cur_spec.label}[/]  [dim]({active_slug}.{cur_spec.key})[/]",
-                    Rule(style="dim"),
+                    self._rule(),
                     f"[bold]Current Value:[/]  [{c['grad_end']}]{cur_val_disp}[/]",
                     f"[bold]Default Value:[/]  [dim]{def_val_disp}[/]",
                     f"[bold]Setting Type:[/]   [dim]{cur_spec.setting_type}{' (interactive models list)' if cur_spec.setting_type == 'model' else ''}[/]",
@@ -14188,7 +14843,7 @@ class LocalAICLI:
                     f"[bold {c['accent']}]Tooltip / Description[/]",
                     cur_spec.description or "No description provided.",
                     "",
-                    Rule(style="dim"),
+                    self._rule(),
                     f"[bold]Config File:[/]    [dim]{PLUGIN_CONFIG_FILE}[/]",
                 ])
 
@@ -14329,7 +14984,7 @@ class LocalAICLI:
                     right_blocks = res
                 else:
                     left_rows = [(spec.title, True, "PLUGIN")]
-                    right_blocks = [Markdown(str(res)) if isinstance(res, str) else res]
+                    right_blocks = [self._markdown(str(res)) if isinstance(res, str) else res]
             except Exception as exc:
                 left_rows = [(spec.title, True, "ERROR")]
                 right_blocks = [f"[{self.colors['err']}]Plugin tab render error: {exc}[/]"]
@@ -14544,7 +15199,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="Override model identifier")
     p.add_argument("--agent", help="Activate a specific agent by name")
     p.add_argument("--workflow", help="Activate a specific workflow by name")
-    p.add_argument("--mode", choices=["plan", "build"], help="Set execution mode (plan or build)")
+    p.add_argument("--mode", choices=["auto", "default", "plan", "build"], help="Set execution mode (auto, default, plan, or build)")
     p.add_argument("--resume", metavar="SESSION_ID", help="Resume a saved session ID (or 'latest')")
     p.add_argument("--auto-approve", action="store_true", help="Auto-approve file edits")
     p.add_argument("--no-docs-skills", action="store_true", help="Disable AI on-demand docs & skills lookup tools")

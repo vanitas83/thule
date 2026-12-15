@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 import argparse
 import atexit
@@ -1136,6 +1136,17 @@ class Config:
     plugin_store_repo: str = DEFAULT_PLUGIN_STORE_REPO
     plugin_store_branch: str = "main"
     plugin_store_token: str = ""
+    # Thought trace summarization (any provider, small/fast model):
+    summarize_thoughts: bool = True
+    thought_summary_provider: str = ""
+    thought_summary_model: str = ""
+    thought_summary_base_url: str = ""
+    thought_summary_api_key: str = ""
+    # Verification, context, and OpenCode-style UI:
+    show_sidebar: bool = True
+    auto_verify_on_edit: bool = True
+    auto_verify_gate: bool = False
+    tool_output_decay_turns: int = 4
 
     @classmethod
     def load(cls) -> "Config":
@@ -4440,6 +4451,23 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "repo_map",
+            "description": (
+                "Generate an AST/symbol map of the repository or a subdirectory, showing files and "
+                "their classes/functions with line ranges so you can read exact slices efficiently."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative directory path (default '.')"},
+                    "max_files": {"type": "integer", "description": "Maximum files to include (default 60)"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_execution_mode",
             "description": (
                 "When AUTO execution mode is active, switch the active sub-mode between 'plan' (read-only analysis "
@@ -6623,41 +6651,71 @@ class LocalAICLI:
         else:
             self.chat_items.append("[dim]Commit cancelled.[/]")
 
-    def show_repo_map(self) -> None:
+    @staticmethod
+    def _extract_file_symbols(fp: Path, max_syms: int = 8) -> List[str]:
+        syms: List[str] = []
+        try:
+            txt = fp.read_text(errors="ignore")
+            if fp.suffix == ".py":
+                tree = ast.parse(txt)
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef):
+                        methods = [
+                            n.name for n in node.body
+                            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        ][:4]
+                        m_str = f"({','.join(methods)})" if methods else ""
+                        syms.append(f"class {node.name}{m_str} L{node.lineno}-{getattr(node, 'end_lineno', node.lineno)}")
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        syms.append(f"def {node.name} L{node.lineno}-{getattr(node, 'end_lineno', node.lineno)}")
+                    if len(syms) >= max_syms:
+                        break
+            else:
+                for lno, ln in enumerate(txt.splitlines(), 1):
+                    m = re.match(r"^(?:export\s+)?(?:async\s+)?(?:def|class|func|fn|function|struct|interface)\s+([a-zA-Z0-9_]+)", ln.strip())
+                    if m:
+                        syms.append(f"{m.group(1)}@L{lno}")
+                        if len(syms) >= max_syms:
+                            break
+        except Exception:
+            pass
+        return syms
+
+    def _build_repo_map_text(self, rel_root: str = ".", max_files: int = 60, rich_markup: bool = False) -> str:
         ignore = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build"}
-        lines = [f"[bold]Repository Map ({Path.cwd().name})[/]"]
+        root_p = (Path.cwd() / rel_root).resolve() if rel_root not in ("", ".") else Path.cwd()
+        if not root_p.exists():
+            return f"Path not found: {rel_root}"
+        lines = [f"[bold]Repository Map ({root_p.name})[/]" if rich_markup else f"Repository Map ({root_p.name})"]
         count = 0
-        for root, dirs, files in os.walk(Path.cwd()):
+        for root, dirs, files in os.walk(root_p):
             dirs[:] = [d for d in sorted(dirs) if d not in ignore and not d.startswith(".")]
-            rel_dir = Path(root).relative_to(Path.cwd())
+            rel_dir = Path(root).relative_to(root_p)
             depth = len(rel_dir.parts)
             if depth > 3:
                 continue
             indent = "  " * depth
             if depth > 0:
-                lines.append(f"{indent}[bold]{rel_dir.name}/[/]")
+                lines.append(f"{indent}[bold]{rel_dir.name}/[/]" if rich_markup else f"{indent}{rel_dir.name}/")
             for f in sorted(files):
                 if f.startswith("."):
                     continue
                 fp = Path(root) / f
-                defs: List[str] = []
-                if fp.suffix in (".py", ".ts", ".js", ".go", ".rs", ".c", ".h", ".lua"):
-                    try:
-                        txt = fp.read_text(errors="ignore")
-                        for m in re.finditer(r"^(?:def|class|func|fn|function)\s+([a-zA-Z0-9_]+)", txt, re.M):
-                            defs.append(m.group(1))
-                            if len(defs) >= 5:
-                                break
-                    except Exception:
-                        pass
-                sym = f" [dim]({', '.join(defs)})[/]" if defs else ""
+                defs = self._extract_file_symbols(fp) if fp.suffix in (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".c", ".h", ".lua") else []
+                if defs:
+                    sym = f" [dim]({'; '.join(defs)})[/]" if rich_markup else f" ({'; '.join(defs)})"
+                else:
+                    sym = ""
                 lines.append(f"{indent}  {f}{sym}")
                 count += 1
-                if count >= 90:
+                if count >= max_files:
                     break
-            if count >= 90:
+            if count >= max_files:
                 break
-        self.chat_items.append("\n".join(lines))
+        return "\n".join(lines)
+
+    def show_repo_map(self) -> None:
+        self.chat_items.append(self._build_repo_map_text(".", max_files=90, rich_markup=True))
 
     def _collect_recent_code_blocks(self) -> List[Dict[str, str]]:
         blocks: List[Dict[str, str]] = []
@@ -6814,6 +6872,11 @@ class LocalAICLI:
             ("/redo", "Redo previously undone turn"),
             ("/compact", "Summarize older turns to compact context"),
             ("/ref", f"Toggle AI docs & skills lookup (current: {'ON' if self.config.auto_docs_skills else 'OFF'})"),
+            ("/verify", "Run .thule/verify.json or auto-detected checks"),
+            ("/worktree", "Shadow git worktree sandbox (start/diff/apply/discard)"),
+            ("/sidebar", "Toggle OpenCode-style right sidebar (Ctrl+B)"),
+            ("/eval", "Benchmark prompt across configured models/profiles"),
+            ("/learn", "Extract reusable project skill from current session"),
             ("/theme", f"Theme studio & editor (current: {self.config.theme})"),
             ("/init", "Generate AGENTS.md project context in current directory"),
             ("/export", "Export current conversation to Markdown"),
@@ -7324,6 +7387,108 @@ class LocalAICLI:
             "message_count": len(target),
         }
 
+    async def run_eval_benchmark(self, prompt_text: str) -> None:
+        targets: List[Tuple[str, str, str, str]] = [
+            (self.config.provider, self.config.base_url.rstrip("/"), self.config.api_key, self.config.model)
+        ]
+        for prof in load_profiles()[:3]:
+            p_prov = str(prof.get("provider") or self.config.provider)
+            p_url = str(prof.get("base_url") or self.config.base_url).rstrip("/")
+            p_key = str(prof.get("api_key") or "")
+            p_mod = str(prof.get("model") or "")
+            if p_mod and (p_prov, p_mod) != (self.config.provider, self.config.model):
+                targets.append((p_prov, p_url, p_key, p_mod))
+
+        tbl = Table(
+            box=self._table_box(),
+            border_style=self._border_color(),
+            header_style="bold",
+            padding=(0, 1),
+        )
+        tbl.add_column("Model", no_wrap=True)
+        tbl.add_column("Status", width=8, no_wrap=True)
+        tbl.add_column("Time", width=8, justify="right")
+        tbl.add_column("Output", width=10, justify="right")
+        tbl.add_column("Preview", overflow="ellipsis")
+
+        for prov, url, key, mod in targets:
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            t0 = time.monotonic()
+            try:
+                async with httpx.AsyncClient(timeout=45.0) as client:
+                    r = await client.post(
+                        f"{url}/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": mod,
+                            "messages": [{"role": "user", "content": prompt_text}],
+                            "temperature": 0.1,
+                            "max_tokens": min(1024, self.config.max_tokens),
+                        },
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                    txt = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL).strip()
+                    dt = time.monotonic() - t0
+                    prev = txt.replace("\n", " ")[:48]
+                    tbl.add_row(f"{prov}:{mod}", Text("OK", style=self.colors["ok"]), f"{dt:.2f}s", f"{len(txt)}c", prev)
+            except Exception as exc:
+                dt = time.monotonic() - t0
+                tbl.add_row(f"{prov}:{mod}", Text("ERR", style=self.colors["err"]), f"{dt:.2f}s", "-", str(exc)[:48])
+
+        self.chat_items.append(Group(Text(f"Eval Benchmark: {prompt_text[:64]}", style="bold"), tbl))
+
+    async def learn_skill_from_session(self, slug_hint: str = "") -> None:
+        if not self.messages:
+            self.chat_items.append("[dim]Nothing in this session yet to extract a skill from.[/]")
+            return
+        convo_snip = "\n".join(
+            f"{m.get('role')}: {str(m.get('content', ''))[:600]}"
+            for m in self.messages[-12:]
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        )
+        agents, _ = load_agents_and_workflows()
+        ag = agents.get(self.config.active_name) or AgentDef("default", "", "")
+        _, base_url, api_key, model_name = self.resolve_endpoint(ag)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                r = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model_name,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Distill reusable project conventions, commands, and gotchas from this session into a concise "
+                                    "SKILL.md with YAML frontmatter (`name` and `description`). Output ONLY the markdown file."
+                                ),
+                            },
+                            {"role": "user", "content": convo_snip},
+                        ],
+                        "temperature": 0.1,
+                    },
+                )
+                r.raise_for_status()
+                md = str(r.json()["choices"][0]["message"]["content"]).strip()
+                md = re.sub(r"<think>.*?</think>", "", md, flags=re.DOTALL).strip()
+        except Exception as exc:
+            self.chat_items.append(f"[{self.colors['err']}]/learn failed: {exc}[/]")
+            return
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", slug_hint or self.session_name or "learned-skill").strip("-").lower() or "learned-skill"
+        out_dir = Path.cwd() / ".thule" / "skills" / slug
+        out_dir.mkdir(parents=True, exist_ok=True)
+        skill_file = out_dir / "SKILL.md"
+        skill_file.write_text(md + "\n", encoding="utf-8")
+        self.chat_items.append(f"[{self.colors['ok']}]Extracted reusable skill -> {skill_file}[/]")
+
     async def compact_session(
         self,
         instructions: str = "",
@@ -7396,10 +7561,22 @@ class LocalAICLI:
                 if not summary:
                     raise RuntimeError("Model returned an empty compaction summary")
 
+                pinned_lines: List[str] = []
+                if self.tasks:
+                    pinned_lines.append("Active Roadmap:")
+                    for i, t in enumerate(self.tasks, 1):
+                        pinned_lines.append(f"  {i}. [{t.get('status', 'pending')}] {t.get('title', '')}")
+                if getattr(self, "checkpoints", None):
+                    mod_files = list(dict.fromkeys(cp.get("path", "") for cp in self.checkpoints if cp.get("path")))
+                    if mod_files:
+                        pinned_lines.append("Modified Files: " + ", ".join(mod_files[:15]))
+                pinned_lines.append(f"Execution Mode: {self.config.execution_mode}")
+                pinned_block = "\n\n[Pinned Session State]\n" + "\n".join(pinned_lines)
+
                 new_msgs: List[Dict[str, Any]] = []
                 if sys_msg:
                     new_msgs.append(sys_msg)
-                new_msgs.append({"role": "user", "content": f"[Compacted Session Summary]\n{summary}"})
+                new_msgs.append({"role": "user", "content": f"[Compacted Session Summary]\n{summary}{pinned_block}"})
                 if trailing_assistant_msg is not None:
                     new_msgs.append(trailing_assistant_msg)
                 convo[:] = new_msgs
@@ -7604,7 +7781,7 @@ class LocalAICLI:
 
         all_cmds = self._all_slash_commands()
         builtin_set = {c for c, _ in self.SLASH_COMMANDS} | {
-            "/mode", "/roadmap", "/artifacts", "/rewind", "/tasks", "/hooks", "/btw", "/redo", "/plugins", "/generate", "/docs"
+            "/mode", "/roadmap", "/verify", "/worktree", "/sidebar", "/eval", "/learn", "/artifacts", "/rewind", "/tasks", "/hooks", "/btw", "/redo", "/plugins", "/generate", "/docs"
         }
         plugin_set = set(PLUGIN_REGISTRY.commands.keys())
 
@@ -8592,6 +8769,42 @@ class LocalAICLI:
             else:
                 self.browse_sessions()
             return True
+        if cmd == "/verify":
+            arg_v = text[len(cmd):].strip().lower()
+            if arg_v == "init":
+                v_path = Path.cwd() / ".thule" / "verify.json"
+                v_path.parent.mkdir(parents=True, exist_ok=True)
+                if not v_path.exists():
+                    v_path.write_text(json.dumps({"commands": ["python3 -m py_compile *.py"]}, indent=2))
+                self.chat_items.append(f"[{self.colors['ok']}]Verification config ready: {v_path}[/]")
+            else:
+                self.run_verify_gate(add_to_chat=True)
+            return True
+        if cmd == "/worktree":
+            self.handle_worktree_command(text[len(cmd):].strip())
+            return True
+        if cmd == "/sidebar":
+            self.config.show_sidebar = not getattr(self.config, "show_sidebar", True)
+            self.config.save()
+            st = "ON" if self.config.show_sidebar else "OFF"
+            self.chat_items.append(f"[{self.colors['ok']}]Right sidebar: {st} (Ctrl+B to toggle)[/]")
+            return True
+        if cmd == "/eval":
+            prompt_arg = text[len(cmd):].strip()
+            if not prompt_arg:
+                prompt_arg = next(
+                    (str(m.get("content", "")).strip() for m in reversed(self.messages) if m.get("role") == "user" and m.get("content")),
+                    "",
+                )
+            if not prompt_arg:
+                self.chat_items.append("[dim]Usage: /eval <prompt> (or run after at least one user message).[/]")
+            else:
+                self._run_async_blocking(self.run_eval_benchmark(prompt_arg))
+            return True
+        if cmd == "/learn":
+            slug_arg = text[len(cmd):].strip()
+            self._run_async_blocking(self.learn_skill_from_session(slug_arg))
+            return True
         if cmd == "/theme":
             targ = text[len(cmd):].strip().lower()
             if targ == "edit":
@@ -8775,6 +8988,11 @@ class LocalAICLI:
         ("/compact", "Summarize older turns to compact context"),
         ("/auto", "Toggle auto-approve for file edits & commands"),
         ("/ref", "Toggle AI on-demand docs & skills lookup"),
+        ("/verify", "Run verification gate checks"),
+        ("/worktree", "Manage shadow git worktree sandbox"),
+        ("/sidebar", "Toggle right sidebar"),
+        ("/eval", "Benchmark prompt across models/profiles"),
+        ("/learn", "Extract project skill from session"),
         ("/theme", "Open theme studio & editor"),
         ("/init", "Generate AGENTS.md project context in current directory"),
         ("/export", "Export current conversation to Markdown"),
@@ -9655,10 +9873,51 @@ class LocalAICLI:
 
         return visual_rows, cursor_row, cursor_col
 
+    def _render_sidebar_lines(self, side_w: int, num_rows: int) -> List[str]:
+        c = self.colors
+        muted = self._muted_color()
+        ctx = self.get_context_usage_info()
+        mcp_cnt = len(getattr(MCP_MANAGER, "servers", {}) or {})
+        plug_cnt = len(PLUGIN_REGISTRY.plugins) - len(self.config.disabled_plugins)
+        mod_cnt = len({cp.get("path", "") for cp in getattr(self, "checkpoints", []) if cp.get("path")})
+
+        raw_entries: List[str] = [
+            f"[bold {c['accent']}]{self.session_name or self.session_id[:16]}[/]  {self._mode_badge_markup()}",
+            f"[{muted}]ctx {ctx['used_tokens']:,} ({ctx['pct_used']}%) · mod {mod_cnt}[/]",
+            f"[{muted}]mcp {mcp_cnt} · plugins {max(0, plug_cnt)}[/]",
+        ]
+        if self.tasks:
+            done_c = sum(1 for t in self.tasks if t.get("status") == "done")
+            raw_entries.append(f"[bold]Roadmap[/] [{muted}]({done_c}/{len(self.tasks)})[/]")
+            for t in self.tasks[: max(1, num_rows - len(raw_entries))]:
+                st = t.get("status", "pending")
+                title = str(t.get("title", "")).strip()
+                if st == "done":
+                    raw_entries.append(f"[{c['ok']}]✓[/] [{muted}]{title}[/]")
+                elif st == "in_progress":
+                    raw_entries.append(f"[{c['warn']}]●[/] {title}")
+                elif st == "failed":
+                    raw_entries.append(f"[{c['err']}]✗[/] {title}")
+                else:
+                    raw_entries.append(f"[{muted}]○ {title}[/]")
+
+        out: List[str] = []
+        for idx_r in range(num_rows):
+            if idx_r < len(raw_entries):
+                t = Text.from_markup(raw_entries[idx_r])
+                t.truncate(side_w, overflow="ellipsis")
+                out.append(self._render_single_line_ansi(t, side_w))
+            else:
+                out.append("")
+        return out
+
     def _build_dynamic_zone(
         self, current_input: str, cursor: int, width: int, height: int
     ) -> Tuple[List[str], int, int]:
-        row_w = max(16, width - 1)
+        use_sidebar = bool(getattr(self.config, "show_sidebar", True)) and width >= 100
+        side_w = min(34, max(26, width // 4)) if use_sidebar else 0
+        main_w = (width - side_w - 3) if use_sidebar else width
+        row_w = max(16, main_w - 1)
         max_zone_rows = max(4, height - 1)
 
         # 1. Input rows (bounded so the dynamic zone always fits inside the viewport)
@@ -9689,7 +9948,7 @@ class LocalAICLI:
                 ac_lines.append(self._render_single_line_ansi(t, row_w))
 
         # 3. Rule + status line
-        rule_line = self._render_single_line_ansi(self._rule(), width)
+        rule_line = self._render_single_line_ansi(self._rule(), main_w)
         cwd_short = Path.cwd().name
         git_info = get_git_summary()
         git_seg = f" ({git_info})" if git_info else ""
@@ -9757,8 +10016,18 @@ class LocalAICLI:
                 stream_rendered = s_clean
 
         zone_lines = stream_rendered + sp_rendered + [rule_line, status_line] + input_lines + ac_lines
+        if use_sidebar:
+            side_lines = self._render_sidebar_lines(side_w, len(zone_lines))
+            sep = self._render_single_line_ansi(Text(" │ ", style=self._border_color()), 3)
+            combined_zone: List[str] = []
+            for z_ln, s_ln in zip(zone_lines, side_lines):
+                zt = Text.from_ansi(z_ln)
+                zt.truncate(main_w, overflow="crop")
+                pad = max(0, main_w - zt.cell_len)
+                combined_zone.append(f"{z_ln}{' ' * pad}{sep}{s_ln}")
+            zone_lines = combined_zone
         cursor_row_in_zone = len(stream_rendered) + len(sp_rendered) + 2 + in_cur_row
-        cursor_col_1based = max(1, min(width, in_cur_col))
+        cursor_col_1based = max(1, min(main_w, in_cur_col))
         return zone_lines, cursor_row_in_zone, cursor_col_1based
 
     def _erase_dynamic_zone_seq(self) -> str:
@@ -9968,6 +10237,10 @@ class LocalAICLI:
                 buf = buf[:cursor] + "\n" + buf[cursor:]
                 cursor += 1
                 self._update_input(prev_buf, buf, cursor)
+            elif key == "CTRL_B":
+                self.config.show_sidebar = not getattr(self.config, "show_sidebar", True)
+                self.config.save()
+                self.render_prompt_view(buf, cursor)
             elif key == "CTRL_P":
                 chosen = self.open_command_palette()
                 if chosen:
@@ -10324,6 +10597,140 @@ class LocalAICLI:
             if getattr(self, "active_tab", "") == "prompt" and hasattr(self, "render_prompt_view"):
                 self.render_prompt_view("", 0)
 
+    def ask_hunk_approval(self, rel_path: str, old_text: str, new_text: str, label: str = "") -> Tuple[str, str]:
+        if self.config.permission_mode == "yolo":
+            return "auto", new_text
+        if self.config.auto_approve or self.config.permission_mode == "auto-edit" or "edit_file" in self.config.always_allow:
+            return "auto", new_text
+        if old_text == new_text:
+            return "auto", new_text
+
+        old_lines = old_text.splitlines(keepends=True)
+        new_lines = new_text.splitlines(keepends=True)
+        sm = difflib.SequenceMatcher(None, old_lines, new_lines)
+        groups = list(sm.get_grouped_opcodes(3))
+        if len(groups) <= 1:
+            dec = self.ask_approval(label or f"edit_file: {rel_path}", "edit_file")
+            return dec, new_text
+
+        options = [
+            "1. Allow all hunks (Enter / y)",
+            f"2. Review hunk-by-hunk ({len(groups)} hunks) (h)",
+            '3. Always allow "edit_file" in this workspace',
+            "4. Deny (Esc / n)",
+        ]
+        self._pause_esc_watcher = True
+        saved_spinners = list(getattr(self, "_active_spinners", []))
+        if hasattr(self, "_active_spinners"):
+            self._active_spinners.clear()
+        self._ensure_sane_tty()
+        idx = 0
+        choice = "deny"
+        try:
+            with self._alt_screen_overlay(enable_mouse=False):
+                while True:
+                    self._ensure_sane_tty()
+                    sys.stdout.write("\033[H\033[J\033[?25l")
+                    sys.stdout.flush()
+                    self.render_header()
+                    w = self.console.width
+                    self.console.print(f"\n[bold {self.colors['warn']}]PERMISSION REQUESTED[/]")
+                    self.console.print(f"[bold]{label or rel_path}[/]  [dim]({len(groups)} hunks)[/]\n")
+                    for i, opt in enumerate(options):
+                        if i == idx:
+                            self.console.print(universal_gradient_text(f"> {opt}", self.colors, 0, w, bold=True))
+                        else:
+                            self.console.print(f"  {opt}")
+                    self.console.print("\n[dim][Up/Down · Enter/y allow · h hunk-by-hunk · Esc/n deny][/]")
+                    key = read_key()
+                    if key == "RESIZE":
+                        continue
+                    if key == "UP":
+                        idx = (idx - 1) % len(options)
+                    elif key == "DOWN":
+                        idx = (idx + 1) % len(options)
+                    elif key in ("y", "Y"):
+                        choice = "once"
+                        break
+                    elif key in ("h", "H"):
+                        choice = "hunks"
+                        break
+                    elif key in ("n", "N", "ESC"):
+                        choice = "deny"
+                        break
+                    elif key == "ENTER":
+                        choice = ("once", "hunks", "always", "deny")[idx]
+                        break
+
+                if choice == "hunks":
+                    accepted_groups: List[bool] = []
+                    apply_rest = False
+                    aborted = False
+                    for h_i, grp in enumerate(groups, 1):
+                        if apply_rest:
+                            accepted_groups.append(True)
+                            continue
+                        i1 = grp[0][1]
+                        i2 = grp[-1][2]
+                        j1 = grp[0][3]
+                        j2 = grp[-1][4]
+                        h_old = "".join(old_lines[i1:i2])
+                        h_new = "".join(new_lines[j1:j2])
+                        while True:
+                            self._ensure_sane_tty()
+                            sys.stdout.write("\033[H\033[J\033[?25l")
+                            sys.stdout.flush()
+                            self.render_header()
+                            self.console.print(self._render_diff_block(f"Hunk {h_i}/{len(groups)} · {rel_path}", h_old, h_new, max_rows=36))
+                            self.console.print("\n[dim][y] apply hunk  [n] skip hunk  [a] apply remaining  [q/Esc] abort[/]")
+                            hk = read_key()
+                            if hk == "RESIZE":
+                                continue
+                            if hk in ("y", "Y", "ENTER"):
+                                accepted_groups.append(True)
+                                break
+                            if hk in ("n", "N"):
+                                accepted_groups.append(False)
+                                break
+                            if hk in ("a", "A"):
+                                apply_rest = True
+                                accepted_groups.append(True)
+                                break
+                            if hk in ("q", "Q", "ESC"):
+                                aborted = True
+                                break
+                        if aborted:
+                            return "deny", old_text
+                    if not any(accepted_groups):
+                        return "deny", old_text
+                    rebuilt: List[str] = []
+                    cur_old = 0
+                    for grp, keep in zip(groups, accepted_groups):
+                        g_i1 = grp[0][1]
+                        g_i2 = grp[-1][2]
+                        g_j1 = grp[0][3]
+                        g_j2 = grp[-1][4]
+                        rebuilt.extend(old_lines[cur_old:g_i1])
+                        if keep:
+                            rebuilt.extend(new_lines[g_j1:g_j2])
+                        else:
+                            rebuilt.extend(old_lines[g_i1:g_i2])
+                        cur_old = g_i2
+                    rebuilt.extend(old_lines[cur_old:])
+                    return "once", "".join(rebuilt)
+        finally:
+            self._pause_esc_watcher = False
+            if hasattr(self, "_active_spinners") and saved_spinners:
+                self._active_spinners.extend(saved_spinners)
+                self._render_active_spinners()
+            self._invalidate_prompt_screen()
+
+        if choice == "always":
+            if "edit_file" not in self.config.always_allow:
+                self.config.always_allow.append("edit_file")
+                self.config.save()
+        return choice, new_text
+
 
     @staticmethod
     def _truncate_head_tail(text: str, head_bytes: int = 4096, tail_bytes: int = 8192) -> str:
@@ -10350,6 +10757,177 @@ class LocalAICLI:
             force_manual=True,
         )
         return fp, decision in ("once", "always", "auto")
+    def _run_post_edit_diagnostics(self, fp: Path) -> str:
+        if not getattr(self.config, "auto_verify_on_edit", True) or not fp.is_file():
+            return ""
+        ext = fp.suffix.lower()
+        issues: List[str] = []
+        try:
+            if ext == ".py":
+                res = subprocess.run(
+                    [sys.executable, "-m", "py_compile", str(fp)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if res.returncode != 0:
+                    issues.extend((res.stderr or res.stdout).strip().splitlines()[:8])
+                elif shutil.which("ruff"):
+                    r2 = subprocess.run(
+                        ["ruff", "check", "--quiet", "--output-format=concise", str(fp)],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    if r2.returncode != 0 and (r2.stdout or r2.stderr).strip():
+                        issues.extend((r2.stdout or r2.stderr).strip().splitlines()[:8])
+            elif ext == ".json":
+                try:
+                    json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                except json.JSONDecodeError as je:
+                    issues.append(f"JSONDecodeError: {je}")
+            elif ext in (".js", ".mjs", ".cjs") and shutil.which("node"):
+                res = subprocess.run(["node", "--check", str(fp)], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0:
+                    issues.extend((res.stderr or res.stdout).strip().splitlines()[:8])
+            elif ext in (".sh", ".bash") and shutil.which("bash"):
+                res = subprocess.run(["bash", "-n", str(fp)], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0:
+                    issues.extend((res.stderr or res.stdout).strip().splitlines()[:8])
+        except Exception:
+            pass
+        if not issues:
+            return ""
+        self.chat_items.append(f"[{self.colors['warn']}]! diagnostics ({fp.name}): {issues[0][:100]}[/]")
+        return "\n\n[Post-Edit Diagnostics — fix before finishing]\n" + "\n".join(issues[:12])
+
+    def run_verify_gate(self, add_to_chat: bool = True) -> Tuple[bool, str]:
+        cfg_p = Path.cwd() / ".thule" / "verify.json"
+        cmds: List[str] = []
+        if cfg_p.is_file():
+            try:
+                data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if isinstance(data.get("commands"), list):
+                    cmds = [str(c).strip() for c in data["commands"] if str(c).strip()]
+                else:
+                    for key in ("lint", "typecheck", "test"):
+                        if data.get(key):
+                            cmds.append(str(data[key]).strip())
+            except Exception as exc:
+                msg = f"Invalid .thule/verify.json: {exc}"
+                if add_to_chat:
+                    self.chat_items.append(f"[{self.colors['err']}]{msg}[/]")
+                return False, msg
+        else:
+            if (Path.cwd() / "pyproject.toml").is_file() or (Path.cwd() / "tests").is_dir():
+                if shutil.which("pytest"):
+                    cmds.append("pytest -q")
+            if (Path.cwd() / "package.json").is_file() and shutil.which("npm"):
+                try:
+                    pkg = json.loads((Path.cwd() / "package.json").read_text())
+                    if (pkg.get("scripts") or {}).get("test"):
+                        cmds.append("npm test -- --watchAll=false")
+                except Exception:
+                    pass
+            if (Path.cwd() / "Cargo.toml").is_file() and shutil.which("cargo"):
+                cmds.append("cargo check --quiet")
+
+        if not cmds:
+            msg = "No verification commands configured (.thule/verify.json) or auto-detected."
+            if add_to_chat:
+                self.chat_items.append(f"[dim]{msg}[/]")
+            return True, msg
+
+        results: List[str] = []
+        all_ok = True
+        for cmd in cmds:
+            try:
+                res = subprocess.run(
+                    cmd, shell=True, capture_output=True, text=True,
+                    timeout=max(10, self.config.command_timeout),
+                )
+                ok = res.returncode == 0
+                if not ok:
+                    all_ok = False
+                badge = f"[{self.colors['ok']}]PASS[/]" if ok else f"[{self.colors['err']}]FAIL[/]"
+                out_tail = "\n".join((res.stdout + "\n" + res.stderr).strip().splitlines()[-8:])
+                results.append(f"{badge} `{cmd}`" + (f"\n[dim]{out_tail}[/]" if (not ok and out_tail) else ""))
+            except subprocess.TimeoutExpired:
+                all_ok = False
+                results.append(f"[{self.colors['err']}]TIMEOUT[/] `{cmd}`")
+        summary = "\n".join(results)
+        if add_to_chat:
+            self.chat_items.append(summary)
+        return all_ok, summary
+
+    def handle_worktree_command(self, arg_str: str) -> None:
+        parts = arg_str.strip().split(None, 1)
+        sub = parts[0].lower() if parts else "status"
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        wt_state = getattr(self, "_shadow_worktree", None)
+
+        if sub == "status":
+            if not wt_state:
+                self.chat_items.append("[dim]No active shadow worktree. Use `/worktree start [name]` to isolate edits.[/]")
+            else:
+                self.chat_items.append(
+                    f"[{self.colors['accent']}]Active shadow worktree:[/] {wt_state['path']} (branch `{wt_state['branch']}`, base `{wt_state['base_dir']}`)"
+                )
+            return
+
+        if sub == "start":
+            if wt_state:
+                self.chat_items.append(f"[{self.colors['warn']}]Already inside shadow worktree {wt_state['path']}. Run `/worktree apply` or `/worktree discard` first.[/]")
+                return
+            root_res = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+            if root_res.returncode != 0:
+                self.chat_items.append(f"[{self.colors['err']}]Not a git repository.[/]")
+                return
+            base_dir = Path(root_res.stdout.strip()).resolve()
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", arg or datetime.now().strftime("%H%M%S")).strip("-") or "sandbox"
+            wt_dir = base_dir / ".thule" / "worktrees" / slug
+            branch = f"thule-wt-{slug}"
+            wt_dir.parent.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(["git", "worktree", "add", "-b", branch, str(wt_dir)], cwd=base_dir, capture_output=True, text=True)
+            if res.returncode != 0:
+                self.chat_items.append(f"[{self.colors['err']}]Failed to create worktree: {res.stderr.strip()}[/]")
+                return
+            self._shadow_worktree = {"base_dir": str(base_dir), "path": str(wt_dir), "branch": branch}
+            os.chdir(wt_dir)
+            self.chat_items.append(f"[{self.colors['ok']}]Shadow worktree active:[/] {wt_dir} (`{branch}`)")
+            return
+
+        if sub == "diff":
+            if not wt_state:
+                self.chat_items.append("[dim]No active shadow worktree.[/]")
+                return
+            self.show_git_diff()
+            return
+
+        if sub in ("apply", "discard"):
+            if not wt_state:
+                self.chat_items.append("[dim]No active shadow worktree.[/]")
+                return
+            base_dir = Path(wt_state["base_dir"])
+            wt_dir = Path(wt_state["path"])
+            branch = wt_state["branch"]
+            if sub == "apply":
+                diff_res = subprocess.run(["git", "diff"], cwd=wt_dir, capture_output=True, text=True)
+                patch = diff_res.stdout
+                if patch.strip():
+                    ap = subprocess.run(["git", "apply", "--whitespace=nowarn"], cwd=base_dir, input=patch, capture_output=True, text=True)
+                    if ap.returncode != 0:
+                        self.chat_items.append(f"[{self.colors['err']}]git apply failed: {ap.stderr.strip()}[/]")
+                        return
+                    self.chat_items.append(f"[{self.colors['ok']}]Applied shadow worktree patch to {base_dir}.[/]")
+                else:
+                    self.chat_items.append("[dim]No uncommitted changes in shadow worktree.[/]")
+            os.chdir(base_dir)
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=base_dir, capture_output=True, text=True)
+            subprocess.run(["git", "branch", "-D", branch], cwd=base_dir, capture_output=True, text=True)
+            self._shadow_worktree = None
+            if sub == "discard":
+                self.chat_items.append(f"[{self.colors['warn']}]Discarded shadow worktree `{branch}`.[/]")
+            return
+
+        self.chat_items.append("[dim]Usage: /worktree [start [name] | diff | apply | discard | status][/]")
+
     def _maybe_auto_commit(self, rel_path: str, action: str) -> None:
         if not self.config.auto_commit:
             return
@@ -10390,6 +10968,11 @@ class LocalAICLI:
                     "Call `set_execution_mode(mode='build', reason='...')` first if you are ready to implement."
                 )
             return f"Blocked: '{fn_name}' is disabled in PLAN mode. Save a plan with `create_artifact` or ask user to switch to BUILD mode (Shift+Tab)."
+
+        if fn_name == "repo_map":
+            rel = str(args.get("path") or ".").strip() or "."
+            mf = int(args.get("max_files") or 60)
+            return self._build_repo_map_text(rel, max_files=max(10, min(150, mf)), rich_markup=False)
 
         if fn_name == "set_execution_mode":
             target_m = str(args.get("mode", "default")).strip().lower()
@@ -10696,7 +11279,7 @@ class LocalAICLI:
                 match_note = f"fuzzy ratio={best_ratio:.2f} at line {best_idx + 1}"
 
             diff_str = format_unified_diff(current, updated, rel)
-            decision = self.ask_approval(f"fuzzy_edit_file ({match_note}): {rel}", "edit_file")
+            decision, updated = self.ask_hunk_approval(rel, current, updated, f"fuzzy_edit_file ({match_note}): {rel}")
             if decision == "deny":
                 self.chat_items.append(f"[{self.colors['err']}]denied fuzzy edit: {rel}[/]")
                 return "User denied file edit."
@@ -10706,7 +11289,8 @@ class LocalAICLI:
             self.chat_items.append(self._render_diff_block(f"Edit {rel} ({match_note})", current, updated))
             append_history({"time": ts, "agent": agent_label, "status": "APPROVED", "cmd": f"fuzzy_edit {rel}", "out": ""})
             run_lifecycle_hooks("PostToolUse", {"tool_name": "fuzzy_edit_file", "path": rel})
-            return f"Successfully fuzzy-edited {rel} ({match_note})."
+            diag = self._run_post_edit_diagnostics(fp)
+            return f"Successfully fuzzy-edited {rel} ({match_note}).{diag}"
 
         if fn_name == "edit_file":
             rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
@@ -10727,7 +11311,7 @@ class LocalAICLI:
             updated = current.replace(old_text, new_text, 1)
             diff_str = format_unified_diff(current, updated, rel)
 
-            decision = self.ask_approval(f"edit_file: {rel}", "edit_file")
+            decision, updated = self.ask_hunk_approval(rel, current, updated, f"edit_file: {rel}")
             if decision == "deny":
                 self.chat_items.append(f"[{self.colors['err']}]denied edit: {rel}[/]")
                 append_history({"time": ts, "agent": agent_label, "status": "DENIED", "cmd": f"edit {rel}", "out": ""})
@@ -10739,7 +11323,8 @@ class LocalAICLI:
             self.chat_items.append(self._render_diff_block(f"Edit {rel}", current, updated))
             append_history({"time": ts, "agent": agent_label, "status": "APPROVED", "cmd": f"edit {rel}", "out": ""})
             run_lifecycle_hooks("PostToolUse", {"tool_name": "edit_file", "path": rel})
-            return f"Successfully edited {rel}."
+            diag = self._run_post_edit_diagnostics(fp)
+            return f"Successfully edited {rel}.{diag}"
 
         if fn_name == "write_file":
             rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
@@ -10775,7 +11360,8 @@ class LocalAICLI:
             self.chat_items.append(self._render_diff_block(f"Write {rel}", old, content))
             append_history({"time": ts, "agent": agent_label, "status": "APPROVED", "cmd": f"write {rel}", "out": ""})
             run_lifecycle_hooks("PostToolUse", {"tool_name": "write_file", "path": rel})
-            return f"Successfully wrote {rel} ({len(content.splitlines())} lines)."
+            diag = self._run_post_edit_diagnostics(fp)
+            return f"Successfully wrote {rel} ({len(content.splitlines())} lines).{diag}"
 
         if fn_name == "run_shell_command":
             cmd = args.get("command", "").strip()
@@ -11489,6 +12075,83 @@ class LocalAICLI:
         except asyncio.CancelledError:
             pass
 
+    def _resolve_thought_summary_endpoint(self) -> Tuple[str, str, str, str]:
+        prov = (self.config.thought_summary_provider or self.config.provider or "ollama").strip().lower()
+        base_url = (self.config.thought_summary_base_url or "").strip().rstrip("/")
+        if not base_url:
+            if prov == self.config.provider:
+                base_url = self.config.base_url.rstrip("/")
+            else:
+                preset = next((p for p in PROVIDER_PRESETS if p["id"] == prov), None)
+                base_url = (preset["url"] if preset else self.config.base_url).rstrip("/")
+        api_key = (self.config.thought_summary_api_key or "").strip()
+        if not api_key:
+            preset = next((p for p in PROVIDER_PRESETS if p["id"] == prov), None)
+            env_k = preset["env_key"] if preset else ""
+            if env_k and os.environ.get(env_k):
+                api_key = os.environ[env_k]
+            elif prov == self.config.provider:
+                api_key = self.config.api_key
+        model = (self.config.thought_summary_model or "").strip()
+        if not model:
+            small_defaults = {
+                "gemini": "gemini-2.5-flash",
+                "openai": "gpt-4.1-mini",
+                "openrouter": "google/gemini-2.5-flash",
+            }
+            model = small_defaults.get(prov, self.config.model)
+        return prov, base_url, api_key, model
+
+    @staticmethod
+    def _fallback_thought_summary(raw_thought: str) -> str:
+        clean = re.sub(r"\s+", " ", (raw_thought or "")).strip()
+        if not clean:
+            return ""
+        first = re.split(r"(?<=[.!?])\s+", clean)[0]
+        if len(first) > 96:
+            first = first[:93].rstrip() + "..."
+        return first
+
+    async def _summarize_thought_trace(self, raw_thought: str) -> str:
+        snippet = (raw_thought or "").strip()
+        if not snippet:
+            return ""
+        if len(snippet) < 90:
+            return self._fallback_thought_summary(snippet)
+        prov, base_url, api_key, model = self._resolve_thought_summary_endpoint()
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Summarize this AI reasoning trace into a single concise plain-text phrase "
+                        "(max 14 words, present participle, e.g. 'Inspecting diff renderer and checking edge cases'). "
+                        "Output ONLY the summary phrase."
+                    ),
+                },
+                {"role": "user", "content": snippet[-2000:]},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 64,
+            "stream": False,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                r = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                r.raise_for_status()
+                out = r.json()["choices"][0]["message"]["content"]
+                out = re.sub(r"<think>.*?</think>", "", str(out), flags=re.DOTALL)
+                out = re.sub(r"\s+", " ", out).strip().strip('"').strip("'")
+                if out:
+                    return out[:110]
+        except Exception:
+            pass
+        return self._fallback_thought_summary(snippet)
+
     def _start_thinking_spinner(
         self,
         label: str = "",
@@ -11777,6 +12440,27 @@ class LocalAICLI:
         finish_reason: Optional[str] = None
         in_think = False
         last_stream_render = 0.0
+        last_thought_chars = 0
+        thought_task: Optional[asyncio.Task] = None
+
+        def _maybe_refresh_thought_spinner(buf_txt: str) -> None:
+            nonlocal last_thought_chars, thought_task
+            if not self.config.summarize_thoughts or spinner_id is None:
+                return
+            if len(buf_txt) - last_thought_chars < 450:
+                return
+            if thought_task is not None and not thought_task.done():
+                return
+            last_thought_chars = len(buf_txt)
+            sid_snap = spinner_id
+            async def _upd():
+                summ = await self._summarize_thought_trace(buf_txt)
+                if summ:
+                    self._update_thinking_spinner(sid_snap, verb=f"Thought: {summ}")
+            try:
+                thought_task = asyncio.create_task(_upd())
+            except RuntimeError:
+                pass
 
         try:
           async with client.stream("POST", url, headers=headers, json=stream_payload) as resp:
@@ -11819,12 +12503,15 @@ class LocalAICLI:
                   r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
                   if r_piece:
                       reasoning_parts.append(r_piece)
+                      _maybe_refresh_thought_spinner("".join(reasoning_parts))
 
                   c_piece = delta.get("content") or ""
                   if c_piece:
                       content_parts.append(c_piece)
                       if "<think>" in c_piece:
                           in_think = True
+                      if in_think:
+                          _maybe_refresh_thought_spinner("".join(content_parts))
                       if not in_think:
                           visible_text = "".join(content_parts)
                           stripped_vis = visible_text.lstrip()
@@ -11904,6 +12591,27 @@ class LocalAICLI:
             msg["_finish_reason"] = finish_reason
         return msg
 
+    def _apply_tool_output_decay(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        keep_turns = int(getattr(self.config, "tool_output_decay_turns", 4) or 0)
+        if keep_turns <= 0 or not messages:
+            return messages
+        user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+        if len(user_indices) <= keep_turns:
+            return messages
+        cutoff = user_indices[-keep_turns]
+        decayed: List[Dict[str, Any]] = []
+        for idx, m in enumerate(messages):
+            if idx < cutoff and m.get("role") == "tool":
+                raw_c = str(m.get("content") or "")
+                if len(raw_c) > 320:
+                    first_ln = raw_c.strip().splitlines()[0][:120] if raw_c.strip() else ""
+                    mc = dict(m)
+                    mc["content"] = f"[decayed tool output ({len(raw_c)} chars): {first_ln} ...]"
+                    decayed.append(mc)
+                    continue
+            decayed.append(m)
+        return decayed
+
     async def run_single_agent(
         self, agent: AgentDef, convo: List[Dict[str, Any]], label: str
     ) -> str:
@@ -11949,7 +12657,7 @@ class LocalAICLI:
 
                     spinner_id = self._start_thinking_spinner(label)
 
-                    req_messages = list(convo)
+                    req_messages = self._apply_tool_output_decay(list(convo))
                     if req_messages and req_messages[0].get("role") == "system":
                         sys_copy = dict(req_messages[0])
                         sys_copy["content"] = (
@@ -12017,12 +12725,19 @@ class LocalAICLI:
                     raw = msg.get("content") or ""
                     reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
 
+                    turn_thoughts: List[str] = []
                     for pattern in (r"<think>(.*?)</think>", r"<\|channel>thought(.*?)<channel\|>"):
                         for t in re.findall(pattern, raw, flags=re.DOTALL):
                             if t.strip():
                                 self.thoughts.append(f"[{label} | {model_name}]\n{t.strip()}")
+                                turn_thoughts.append(t.strip())
                     if reasoning.strip():
                         self.thoughts.append(f"[{label} | {model_name}]\n{reasoning.strip()}")
+                        turn_thoughts.append(reasoning.strip())
+                    if turn_thoughts and self.config.summarize_thoughts:
+                        t_summary = await self._summarize_thought_trace("\n".join(turn_thoughts))
+                        if t_summary:
+                            self.chat_items.append(f"[dim]◦ Thought — {t_summary}[/]")
 
                     clean = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL)
                     clean = re.sub(r"<\|channel>thought.*?<channel\|>", "", clean, flags=re.DOTALL)

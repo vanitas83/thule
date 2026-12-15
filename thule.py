@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.4"
+__version__ = "1.1.5"
 
 import argparse
 import atexit
@@ -10007,7 +10007,7 @@ class LocalAICLI:
         stream_rendered: List[str] = []
         stream_budget = max(0, above_budget - len(sp_rendered))
         if self._streaming_block is not None and stream_budget > 0:
-            temp_console = Console(width=width, force_terminal=True, color_system=self.console.color_system, theme=self._rich_theme())
+            temp_console = Console(width=row_w, force_terminal=True, color_system=self.console.color_system, theme=self._rich_theme())
             with temp_console.capture() as cap:
                 temp_console.print(self._streaming_block)
             s_raw = cap.get().replace("\r\n", "\n").splitlines()
@@ -12542,13 +12542,20 @@ class LocalAICLI:
             if not self.config.summarize_thoughts or spinner_id is None:
                 return
             clean_t = buf_txt.split("<think>")[-1].split("</think>")[0].strip()
-            step_thresh = 120 if last_thought_chars == 0 else 320
+            step_thresh = 80 if last_thought_chars == 0 else 240
             if len(clean_t) - last_thought_chars < step_thresh:
-                return
-            if thought_task is not None and not thought_task.done():
                 return
             last_thought_chars = len(clean_t)
             sid_snap = spinner_id
+            s_prov, _, _, s_mod = self._resolve_thought_summary_endpoint()
+            if s_prov in LOCAL_PROVIDERS and s_mod == getattr(self, "_active_turn_model", self.config.model):
+                # Local model is busy streaming this turn; show crisp live extraction without queueing behind itself
+                live_s = self._fallback_thought_summary(clean_t)
+                if live_s:
+                    self._update_thinking_spinner(sid_snap, verb=f"Thought: {live_s}")
+                return
+            if thought_task is not None and not thought_task.done():
+                return
             async def _upd():
                 summ = await self._summarize_thought_trace(clean_t)
                 if summ:

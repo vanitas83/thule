@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 import argparse
 import atexit

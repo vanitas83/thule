@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 import argparse
 import atexit
@@ -1144,6 +1144,7 @@ class Config:
     thought_summary_api_key: str = ""
     # Verification, context, and OpenCode-style UI:
     show_sidebar: bool = True
+    sticky_topbar: bool = False
     auto_verify_on_edit: bool = True
     auto_verify_gate: bool = False
     tool_output_decay_turns: int = 4
@@ -4893,6 +4894,10 @@ class LocalAICLI:
         self._auto_resolved_mode: str = "default"
         self._last_nav_hits: List[Tuple[int, int, str]] = []
         self._tab_scroll_offset: int = 0
+        self._chat_line_cache: Dict[Tuple[int, int, str, Any], List[str]] = {}
+        self._last_scroll_ts: float = 0.0
+        self._last_scroll_dir: int = 0
+        self._scroll_accel_level: float = 0.0
         self._last_split_hits: List[Tuple[int, int, int, int, int]] = []
         self._active_spinners: List[Dict[str, Any]] = []
         self._spinner_task: Optional[asyncio.Task] = None
@@ -4933,6 +4938,15 @@ class LocalAICLI:
 
     def _enter_main_screen(self) -> None:
         global _IN_ALT_SCREEN
+        if getattr(self.config, "sticky_topbar", False):
+            mouse_seq = "\033[?1000h\033[?1006h" if self.config.mouse_support else "\033[?1006l\033[?1000l"
+            if not self._in_alt_screen:
+                _write_stdout_all(f"\033[?1049h\033[?2004h{mouse_seq}")
+                self._in_alt_screen = True
+                _IN_ALT_SCREEN = True
+            else:
+                _write_stdout_all(mouse_seq)
+            return
         if self._in_alt_screen or _IN_ALT_SCREEN:
             _write_stdout_all("\033[?1006l\033[?1000l\033[?1049l")
             self._in_alt_screen = False
@@ -5091,8 +5105,6 @@ class LocalAICLI:
         if ly.get("header_style") == "antigravity":
             return 8 if ly.get("header_rule", "line") != "none" else 7
         rows = 1
-        if ly.get("meta_position", "below") != "hidden":
-            rows += 1
         if ly.get("header_rule", "line") != "none":
             rows += 1
         return rows
@@ -6448,37 +6460,11 @@ class LocalAICLI:
             nav.append(suffix, style="dim")
         nav.truncate(w, overflow="ellipsis")
 
-        exec_tag = f" | mode:{self.config.execution_mode.upper()}"
-        auto_tag = " | AUTO" if self.config.auto_approve else ""
-        done_t = sum(1 for t in self.tasks if t.get("status") == "done")
-        task_tag = f" | tasks:{done_t}/{len(self.tasks)}" if self.tasks else ""
-        cp_tag = f" | cp:{len(self.checkpoints)}" if self.checkpoints else ""
-        left_part = f"{target_info} | "
-        right_part = f" | skills:{skills_str}{exec_tag}{auto_tag}{task_tag}{cp_tag}"
-        plain_meta = left_part + mode_label + right_part
-        meta_w = min(w, cell_len(plain_meta))
-        meta_start_col = (
-            0 if align_mode == "left"
-            else (max(0, w - meta_w) if align_mode == "right" else max(0, (w - meta_w) // 2))
-        )
-
-        meta = Text(no_wrap=True)
-        meta.append(left_part, style="dim")
-        meta.append_text(universal_gradient_text(mode_label, self.colors, meta_start_col + cell_len(left_part), w, bold=False))
-        meta.append(right_part, style="dim")
-        meta.truncate(w, overflow="ellipsis")
-
-        if meta_pos == "top":
-            self.console.print(self._align_renderable(meta, align_mode))
+        if show_rule:
             self.console.print(self._align_renderable(nav, align_mode))
-        elif meta_pos == "hidden":
-            self.console.print(self._align_renderable(nav, align_mode))
+            self.console.print(self._rule())
         else:
             self.console.print(self._align_renderable(nav, align_mode))
-            self.console.print(self._align_renderable(meta, align_mode))
-
-        if show_rule:
-            self.console.print(self._rule())
 
     def switch_tab(self, direction: int) -> None:
         all_tabs = get_all_tabs()
@@ -6874,7 +6860,8 @@ class LocalAICLI:
             ("/ref", f"Toggle AI docs & skills lookup (current: {'ON' if self.config.auto_docs_skills else 'OFF'})"),
             ("/verify", "Run .thule/verify.json or auto-detected checks"),
             ("/worktree", "Shadow git worktree sandbox (start/diff/apply/discard)"),
-            ("/sidebar", "Toggle OpenCode-style right sidebar (Ctrl+B)"),
+            ("/topbar", "Toggle sticky topbar & accelerated viewport scroll"),
+            ("/sidebar", "Toggle OpenCode-style right sidebar"),
             ("/eval", "Benchmark prompt across configured models/profiles"),
             ("/learn", "Extract reusable project skill from current session"),
             ("/theme", f"Theme studio & editor (current: {self.config.theme})"),
@@ -8142,7 +8129,7 @@ class LocalAICLI:
                 else:
                     ulines = [f"[bold {self.colors['warn']}]Available Plugin Updates ({len(upds)})[/]"]
                     for uslug, uinfo in upds.items():
-                        ulines.append(f"  • [bold]{uslug}[/]: {uinfo['reason']}")
+                        ulines.append(f"  ● [bold]{uslug}[/]: {uinfo['reason']}")
                     ulines.append("[dim]Run /plugins update all or open Settings -> Plugin Store to update.[/]")
                     self.chat_items.append("\n".join(ulines))
                 return True
@@ -8783,6 +8770,15 @@ class LocalAICLI:
         if cmd == "/worktree":
             self.handle_worktree_command(text[len(cmd):].strip())
             return True
+        if cmd == "/topbar":
+            self.config.sticky_topbar = not getattr(self.config, "sticky_topbar", False)
+            self.config.save()
+            self.scroll_offset = 0
+            self._enter_main_screen()
+            self._invalidate_prompt_screen()
+            st = "ON" if self.config.sticky_topbar else "OFF"
+            self.chat_items.append(f"[{self.colors['ok']}]Sticky topbar & accelerated scroll: {st}[/]")
+            return True
         if cmd == "/sidebar":
             self.config.show_sidebar = not getattr(self.config, "show_sidebar", True)
             self.config.save()
@@ -8990,6 +8986,7 @@ class LocalAICLI:
         ("/ref", "Toggle AI on-demand docs & skills lookup"),
         ("/verify", "Run verification gate checks"),
         ("/worktree", "Manage shadow git worktree sandbox"),
+        ("/topbar", "Toggle sticky topbar & accelerated viewport scroll"),
         ("/sidebar", "Toggle right sidebar"),
         ("/eval", "Benchmark prompt across models/profiles"),
         ("/learn", "Extract project skill from session"),
@@ -9263,7 +9260,7 @@ class LocalAICLI:
         expandable: bool = False,
     ) -> Text:
         """Render a bulleted tool activity line matching the active theme:
-        • Verb subject (meta) (ctrl+o to expand)
+        ● Verb subject (meta) (ctrl+o to expand)
         """
         bullet_color = self.colors.get("grad_end", self.colors.get("accent", DEFAULT_THEME["accent"]))
         verb_color = (
@@ -9272,7 +9269,7 @@ class LocalAICLI:
             else self.colors.get("accent", self.colors.get("grad_start", DEFAULT_THEME["accent"]))
         )
         t = Text()
-        t.append("• ", style=f"bold {bullet_color}")
+        t.append("● ", style=f"bold {bullet_color}")
         t.append(verb, style=f"bold {verb_color}")
         if subject:
             t.append(f" {subject}")
@@ -9290,9 +9287,9 @@ class LocalAICLI:
         detail: str = "",
     ) -> None:
         """Append or coalesce consecutive tool indicators into:
-        • Ran 4 commands (1 failed)
-        • Edited 1 file (configuration.md)
-        • Read 3 files (a.py, b.py, c.py)
+        ● Ran 4 commands (1 failed)
+        ● Edited 1 file (configuration.md)
+        ● Read 3 files (a.py, b.py, c.py)
         """
         entry = {
             "_tool_activity": True,
@@ -9880,10 +9877,27 @@ class LocalAICLI:
         mcp_cnt = len(getattr(MCP_MANAGER, "servers", {}) or {})
         plug_cnt = len(PLUGIN_REGISTRY.plugins) - len(self.config.disabled_plugins)
         mod_cnt = len({cp.get("path", "") for cp in getattr(self, "checkpoints", []) if cp.get("path")})
+        cp_cnt = len(getattr(self, "checkpoints", []))
+
+        agents, _ = load_agents_and_workflows()
+        if self.config.active_mode == "workflow":
+            role_lbl = f"workflow:{self.config.active_name}"
+            target_info = f"{self.config.provider}/{self.config.model}"
+        else:
+            ag = agents.get(self.config.active_name)
+            if ag:
+                prov, _, _, mod = self.resolve_endpoint(ag)
+                target_info = f"{prov}/{mod}"
+            else:
+                target_info = f"{self.config.provider}/{self.config.model}"
+            role_lbl = f"agent:{self.config.active_name}"
+        skills_str = ",".join(self.config.active_skills) if self.config.active_skills else "none"
 
         raw_entries: List[str] = [
             f"[bold {c['accent']}]{self.session_name or self.session_id[:16]}[/]  {self._mode_badge_markup()}",
-            f"[{muted}]ctx {ctx['used_tokens']:,} ({ctx['pct_used']}%) · mod {mod_cnt}[/]",
+            f"[{c['user']}]{target_info}[/]",
+            f"[{muted}]{role_lbl} · skills:{skills_str}[/]",
+            f"[{muted}]ctx {ctx['used_tokens']:,} ({ctx['pct_used']}%) · mod {mod_cnt} · cp {cp_cnt}[/]",
             f"[{muted}]mcp {mcp_cnt} · plugins {max(0, plug_cnt)}[/]",
         ]
         if self.tasks:
@@ -9964,8 +9978,9 @@ class LocalAICLI:
         if self.tasks:
             done_r = sum(1 for t in self.tasks if t.get("status") == "done")
             roadmap_seg = f"[dim] · roadmap:{done_r}/{len(self.tasks)}[/]"
+        scroll_seg = f"[{self.colors['warn']}] · ↑{self.scroll_offset}L[/]" if (getattr(self.config, "sticky_topbar", False) and self.scroll_offset > 0) else ""
         status_text = Text.from_markup(
-            f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
+            f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}{scroll_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
         )
         status_text.truncate(row_w, overflow="ellipsis")
         status_line = self._render_single_line_ansi(status_text, row_w)
@@ -10036,8 +10051,35 @@ class LocalAICLI:
         up = f"\033[{self._zone_cursor_row}A" if self._zone_cursor_row > 0 else ""
         return f"{up}\r\033[J"
 
+    def _render_item_lines_cached(self, item: Any, width: int) -> List[str]:
+        snap = self._chat_item_snapshot(item)
+        key = (id(item), width, self.config.theme, snap)
+        cached = self._chat_line_cache.get(key)
+        if cached is not None:
+            return cached
+        raw = self._render_item_to_ansi(item, width)
+        lines = raw.split("\r\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        if len(self._chat_line_cache) > 600:
+            self._chat_line_cache.clear()
+        self._chat_line_cache[key] = lines
+        return lines
+
+    def _scroll_step(self, direction: int, base: int = 1) -> int:
+        now = time.monotonic()
+        dt = now - self._last_scroll_ts
+        if direction == self._last_scroll_dir and dt < 0.16:
+            self._scroll_accel_level = min(8.0, self._scroll_accel_level + (1.4 if dt < 0.06 else 0.8))
+        else:
+            self._scroll_accel_level = 0.0
+        self._last_scroll_ts = now
+        self._last_scroll_dir = direction
+        return base + int(self._scroll_accel_level * 1.5)
+
     def render_prompt_view(self, current_input: str = "", cursor: int = 0, force_full: bool = False) -> None:
-        if self._in_alt_screen:
+        sticky = bool(getattr(self.config, "sticky_topbar", False))
+        if self._in_alt_screen and not sticky:
             return
         if not current_input and getattr(self, "_live_buf", ""):
             current_input = self._live_buf
@@ -10045,6 +10087,42 @@ class LocalAICLI:
 
         width = max(20, self.console.width)
         height = max(8, self.console.height)
+
+        zone_lines, cursor_row_in_zone, cursor_col = self._build_dynamic_zone(
+            current_input, cursor, width, height
+        )
+
+        if sticky:
+            hdr_lines = self._render_header_to_ansi(width).rstrip("\r\n").split("\r\n")
+            chat_h = max(1, height - len(hdr_lines) - len(zone_lines))
+            all_chat_lines: List[str] = []
+            for item in self.chat_items:
+                all_chat_lines.extend(self._render_item_lines_cached(item, width))
+            max_scroll = max(0, len(all_chat_lines) - chat_h)
+            self.scroll_offset = max(0, min(self.scroll_offset, max_scroll))
+            self._last_max_scroll = max_scroll
+            self._last_chat_h = chat_h
+            end_idx = len(all_chat_lines) - self.scroll_offset
+            start_idx = max(0, end_idx - chat_h)
+            vis_chat = all_chat_lines[start_idx:end_idx]
+            if len(vis_chat) < chat_h:
+                vis_chat = vis_chat + ([""] * (chat_h - len(vis_chat)))
+            frame_lines = hdr_lines + vis_chat + zone_lines
+            frame_lines = frame_lines[:height]
+            cur_row_1based = max(1, min(height, len(hdr_lines) + len(vis_chat) + cursor_row_in_zone + 1))
+            out = (
+                "\033[?2026h\033[?25l\033[H"
+                + "\033[K\r\n".join(frame_lines)
+                + "\033[K\033[J"
+                + f"\033[{cur_row_1based};{cursor_col}H\033[?25h\033[?2026l"
+            )
+            _write_stdout_all(out)
+            self._committed_chat_count = len(self.chat_items)
+            self._prompt_screen_initialized = True
+            self._prompt_needs_full_redraw = False
+            self._last_prompt_width = width
+            return
+
         header_sig = self._prompt_header_signature(width)
 
         committed_mutated = (
@@ -10060,10 +10138,6 @@ class LocalAICLI:
             or header_sig != self._prompt_header_sig
             or len(self.chat_items) < self._committed_chat_count
             or committed_mutated
-        )
-
-        zone_lines, cursor_row_in_zone, cursor_col = self._build_dynamic_zone(
-            current_input, cursor, width, height
         )
 
         parts: List[str] = ["\033[?2026h\033[?25l"]
@@ -10163,7 +10237,25 @@ class LocalAICLI:
                 cursor = cut
                 self._update_input(prev_buf, buf, cursor)
             elif key in ("WHEEL_UP", "WHEEL_DOWN", "PGUP", "PGDN"):
-                # Scrolling is handled natively by the terminal emulator.
+                if getattr(self.config, "sticky_topbar", False):
+                    max_sc = getattr(self, "_last_max_scroll", 100000)
+                    page_step = max(4, getattr(self, "_last_chat_h", 12) - 2)
+                    if key == "WHEEL_UP":
+                        self.scroll_offset = min(max_sc, self.scroll_offset + self._scroll_step(1, base=1))
+                    elif key == "WHEEL_DOWN":
+                        self.scroll_offset = max(0, self.scroll_offset - self._scroll_step(-1, base=1))
+                    elif key == "PGUP":
+                        self.scroll_offset = min(max_sc, self.scroll_offset + page_step)
+                    elif key == "PGDN":
+                        self.scroll_offset = max(0, self.scroll_offset - page_step)
+                    self.render_prompt_view(buf, cursor)
+                continue
+            elif key.startswith("MOUSE_CLICK:") and getattr(self.config, "sticky_topbar", False):
+                parts_m = key.split(":")
+                if len(parts_m) == 4 and parts_m[1] == "0":
+                    act = self._handle_global_mouse_click(int(parts_m[2]), int(parts_m[3]))
+                    if act and act.startswith("TAB:"):
+                        return
                 continue
             elif key == "UP":
                 if self.prompt_history and hist_idx > 0:
@@ -12116,7 +12208,7 @@ class LocalAICLI:
         snippet = (raw_thought or "").strip()
         if not snippet:
             return ""
-        if len(snippet) < 90:
+        if len(snippet) < 80:
             return self._fallback_thought_summary(snippet)
         prov, base_url, api_key, model = self._resolve_thought_summary_endpoint()
         headers = {"Content-Type": "application/json"}
@@ -12136,15 +12228,17 @@ class LocalAICLI:
                 {"role": "user", "content": snippet[-2000:]},
             ],
             "temperature": 0.1,
-            "max_tokens": 64,
+            "max_tokens": 120,
             "stream": False,
         }
+        apply_thinking_payload(prov, model, "off", payload)
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
+            async with httpx.AsyncClient(timeout=15.0) as client:
                 r = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
                 r.raise_for_status()
-                out = r.json()["choices"][0]["message"]["content"]
-                out = re.sub(r"<think>.*?</think>", "", str(out), flags=re.DOTALL)
+                msg_obj = (r.json().get("choices") or [{}])[0].get("message") or {}
+                out = str(msg_obj.get("content") or "")
+                out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL)
                 out = re.sub(r"\s+", " ", out).strip().strip('"').strip("'")
                 if out:
                     return out[:110]
@@ -12447,14 +12541,16 @@ class LocalAICLI:
             nonlocal last_thought_chars, thought_task
             if not self.config.summarize_thoughts or spinner_id is None:
                 return
-            if len(buf_txt) - last_thought_chars < 450:
+            clean_t = buf_txt.split("<think>")[-1].split("</think>")[0].strip()
+            step_thresh = 120 if last_thought_chars == 0 else 320
+            if len(clean_t) - last_thought_chars < step_thresh:
                 return
             if thought_task is not None and not thought_task.done():
                 return
-            last_thought_chars = len(buf_txt)
+            last_thought_chars = len(clean_t)
             sid_snap = spinner_id
             async def _upd():
-                summ = await self._summarize_thought_trace(buf_txt)
+                summ = await self._summarize_thought_trace(clean_t)
                 if summ:
                     self._update_thinking_spinner(sid_snap, verb=f"Thought: {summ}")
             try:
@@ -12737,7 +12833,9 @@ class LocalAICLI:
                     if turn_thoughts and self.config.summarize_thoughts:
                         t_summary = await self._summarize_thought_trace("\n".join(turn_thoughts))
                         if t_summary:
-                            self.chat_items.append(f"[dim]◦ Thought — {t_summary}[/]")
+                            self.chat_items.append(f"[dim]○ Thought — {t_summary}[/]")
+                            if self.active_tab == "prompt":
+                                self.render_prompt_view("", 0)
 
                     clean = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL)
                     clean = re.sub(r"<\|channel>thought.*?<channel\|>", "", clean, flags=re.DOTALL)
@@ -14091,7 +14189,7 @@ class LocalAICLI:
                     for t in cur.tools[:14]:
                         tname = t.get("name", "")
                         tdesc = str(t.get("description", "")).strip().splitlines()[0][:72]
-                        right_blocks.append(f"  • [bold]mcp_{cur.name}_{tname}[/] [dim]— {tdesc}[/]")
+                        right_blocks.append(f"  ● [bold]mcp_{cur.name}_{tname}[/] [dim]— {tdesc}[/]")
                     if len(cur.tools) > 14:
                         right_blocks.append(f"  [dim]... +{len(cur.tools) - 14} more tools[/]")
             else:
@@ -14211,7 +14309,7 @@ class LocalAICLI:
                 tool_est = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") == "tool")
                 chat_est = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") in ("user", "assistant"))
                 for seg_name, est in (("System + Skills + AGENTS.md", sys_est), ("Conversation Turns", chat_est), ("Tool Read/Shell Outputs", tool_est)):
-                    right_blocks.append(f"  [dim]•[/] {seg_name:<28} [bold]~{est:,} tok[/]")
+                    right_blocks.append(f"  [dim]●[/] {seg_name:<28} [bold]~{est:,} tok[/]")
                 right_blocks.append("")
                 right_blocks.append("[dim]Tip: Run /compact in Prompt tab to summarize older turns when ctx > 75%.[/]")
             elif view_idx == 2:
@@ -14277,7 +14375,7 @@ class LocalAICLI:
                     right_blocks.append("[dim]No local inference process (ollama, llama-server, vllm) running on localhost.[/]")
                 else:
                     for lp in hw["llm_processes"]:
-                        right_blocks.append(f"  • [bold]{lp['name']}[/] (PID: {lp['pid']}) — Memory: [bold]{lp['mem_mb']:.1f} MB[/]")
+                        right_blocks.append(f"  ● [bold]{lp['name']}[/] (PID: {lp['pid']}) — Memory: [bold]{lp['mem_mb']:.1f} MB[/]")
 
             self._ui_render_split_frame(
                 "ADVANCED DIAGNOSTICS & CONTEXT",
@@ -14546,8 +14644,9 @@ class LocalAICLI:
     # 10. SETTINGS TAB (Unified Split-Pane Config & Endpoint Probe)
     # --------------------------------------------------------------------------
     def run_settings_tab(self) -> None:
+        expanded_cat = 0
         idx = 0
-        probe_status = "idle (press 'p' to probe endpoint)"
+        probe_status = "idle ('p' to probe)"
         status_msg = ""
 
         while self.active_tab == "settings":
@@ -14558,71 +14657,129 @@ class LocalAICLI:
 
             plugin_cnt = len(PLUGIN_REGISTRY.plugins)
             store_repo_disp = self.config.plugin_store_repo or DEFAULT_PLUGIN_STORE_REPO
-            items: List[Dict[str, Any]] = [
-                {"key": "theme", "label": "Visual Theme", "val": self.config.theme, "default": "default", "desc": f"Cycles color & gradient palettes from {THEMES_DIR}."},
-                {"key": "plugin_store", "label": "Plugin Store", "val": f"{plugin_cnt} installed", "default": "Manage & Configure", "desc": "Open the Plugin Store to install plugins from a GitHub repo, manage & update installed plugins, and configure plugin settings."},
-                {"key": "plugin_store_repo", "label": "Plugin Store GitHub Repo", "val": store_repo_disp, "default": DEFAULT_PLUGIN_STORE_REPO, "desc": "GitHub repository (default: https://github.com/vanitas83/plugins) used by the Plugin Store to browse, download, and update plugins."},
-                {"key": "plugin_store_branch", "label": "Plugin Store Branch", "val": self.config.plugin_store_branch or "main", "default": "main", "desc": "Git branch or tag to fetch plugin manifests and files from in the configured GitHub repository."},
-                {"key": "plugin_store_token", "label": "GitHub Store Token", "val": "***" if self.config.plugin_store_token else "(none)", "default": "(none)", "desc": "Optional GitHub Personal Access Token for private plugin repos or higher API rate limits (also reads GITHUB_TOKEN)."},
-                {"key": "provider", "label": "Default Provider", "val": self.config.provider, "default": "ollama", "desc": "Backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
-                {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL (e.g. http://127.0.0.1:8080/v1 for Strata)."},
-                {"key": "model", "label": "Default Model", "val": self.config.model, "default": "qwen3:8b", "desc": "Model identifier sent on requests unless overridden by the active agent."},
-                {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for cloud APIs (leave empty for local Ollama / Strata / llama.cpp)."},
-                {"key": "stream", "label": "Stream Responses", "val": "ON" if self.config.stream else "OFF", "default": "ON", "desc": "Stream tokens live to the terminal viewport as they are generated."},
-                {"key": "auto_approve", "label": "Auto-Approve File Edits", "val": "ON" if self.config.auto_approve else "OFF", "default": "OFF", "desc": "Skip confirmation prompts for edit_file/write_file (shell commands always prompt)."},
-                {"key": "auto_commit", "label": "Git Auto-Commit Edits", "val": "ON" if self.config.auto_commit else "OFF", "default": "OFF", "desc": "Automatically create a local git commit after each approved file edit."},
-                {"key": "thinking_level", "label": "Thinking Level", "val": self.config.thinking_level.upper(), "default": "MEDIUM", "desc": "Reasoning depth sent to Ollama/Strata/OpenAI/Anthropic (OFF, LOW, MEDIUM, HIGH)."},
-                {"key": "auto_docs_skills", "label": "AI Docs & Skills Lookup", "val": "ON" if self.config.auto_docs_skills else "OFF", "default": "ON", "desc": "Allow the AI to check back at documentation and Skills/ on demand during tasks."},
-                {"key": "permission_mode", "label": "Permission Mode", "val": self.config.permission_mode.upper(), "default": "ASK", "desc": "Tool approval policy: ASK (prompt), AUTO-EDIT (auto file edits), or YOLO (auto all)."},
-                {"key": "web_search_privacy", "label": "Web Privacy Mode (Opt 1)", "val": "ON (SearXNG/Proxy)" if self.config.web_search_privacy else "OFF (Default Opt 3)", "default": "OFF", "desc": "OFF = Option 3 (Brave/Tavily/DDG + per-profile policy). ON = Option 1 (Remote SearXNG / SOCKS5 proxy + Query Gatekeeper; never uses raw local IP)."},
-                {"key": "web_search_mode", "label": "Web Search Policy", "val": self.config.web_search_mode.upper(), "default": "AUTO", "desc": "Default web tool policy (AUTO, FILTERED, ASK, OFF). Abliterated models auto-default to ASK in Option 3 or FILTERED in Privacy Mode."},
-                {"key": "web_search_backend", "label": "Web Search Backend", "val": self.config.web_search_backend.upper(), "default": "AUTO", "desc": "Default Mode backend: AUTO (Tavily -> Brave -> SearXNG -> DDG), BRAVE, TAVILY, SEARXNG, or DDG."},
-                {"key": "web_search_api_key", "label": "Web Search API Key", "val": "***" if self.config.web_search_api_key else "(none)", "default": "(none)", "desc": "API key for Brave Search or Tavily (tvly-...) in Default Mode (also reads BRAVE_API_KEY / TAVILY_API_KEY)."},
-                {"key": "web_search_searxng_url", "label": "SearXNG URL (Privacy)", "val": self.config.web_search_searxng_url or "(none)", "default": "(none)", "desc": "Remote/self-hosted SearXNG base URL used when Web Privacy Mode is ON (also reads SEARXNG_URL)."},
-                {"key": "web_search_proxy", "label": "Web Proxy (Privacy)", "val": self.config.web_search_proxy or "(none)", "default": "(none)", "desc": "SOCKS5/Tor/VPN proxy URL (e.g. socks5h://127.0.0.1:9050) for web_search & web_fetch in Privacy Mode."},
-                {"key": "web_search_eagerness", "label": "Web Search Eagerness", "val": self.config.web_search_eagerness.upper(), "default": "HIGH", "desc": "How proactively the AI looks up docs, versions, and current facts (LOW, MEDIUM, HIGH)."},
-                {"key": "web_search_gatekeeper_model", "label": "Web Gatekeeper Model", "val": self.config.web_search_gatekeeper_model or "(heuristics)", "default": "(heuristics)", "desc": "Optional small local guard model (e.g. qwen2.5:3b) to vet queries in Privacy / FILTERED mode."},
-                {"key": "notify_long_turns", "label": "Long-Turn Notifications", "val": "ON" if self.config.notify_long_turns else "OFF", "default": "OFF", "desc": "Manually enable terminal bell & desktop notifications when a turn exceeds the threshold."},
-                {"key": "notify_threshold_sec", "label": "Notification Threshold (s)", "val": f"{self.config.notify_threshold_sec}s", "default": "15s", "desc": "Seconds a turn must run before firing a long-turn notification."},
-                {"key": "mouse_support", "label": "Mouse Click Support", "val": "ON" if self.config.mouse_support else "OFF", "default": "ON", "desc": "Enable SGR/X10 mouse clicks on navigation tabs, split-pane lists, and menus."},
-                {"key": "temperature", "label": "Temperature", "val": str(self.config.temperature), "default": "0.2", "desc": "Sampling temperature (0.0 = deterministic coding, higher = more creative)."},
-                {"key": "num_ctx", "label": "Context Window (num_ctx)", "val": str(self.config.num_ctx), "default": "32768", "desc": "Context window size in tokens. Keep >= 32768 when reading multi-hundred-line files."},
-                {"key": "max_tokens", "label": "Max Output Tokens", "val": str(self.config.max_tokens), "default": "4096", "desc": "Maximum completion tokens per assistant turn."},
-                {"key": "command_timeout", "label": "Shell Command Timeout (s)", "val": f"{self.config.command_timeout}s", "default": "60s", "desc": "Maximum seconds a shell tool command may run before being terminated."},
-                {"key": "connect", "label": "Launch Endpoint Wizard", "val": "/connect", "default": "wizard", "desc": "Re-open the interactive backend discovery and model picker screen."},
-                {"key": "clear_allow", "label": "Reset Always-Allow List", "val": f"{len(self.config.always_allow)} rules", "default": "0 rules", "desc": "Clear persisted workspace tool/command prefix approvals."},
+
+            categories: List[Tuple[str, List[Dict[str, Any]]]] = [
+                ("Model & Provider", [
+                    {"key": "provider", "label": "Provider", "val": self.config.provider, "default": "ollama", "desc": "Inference backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
+                    {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL."},
+                    {"key": "model", "label": "Model", "val": self.config.model, "default": "qwen3:8b", "desc": "Default model identifier for chat & tool calls."},
+                    {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for cloud providers."},
+                    {"key": "temperature", "label": "Temperature", "val": str(self.config.temperature), "default": "0.2", "desc": "Sampling temperature (0.0 = deterministic, higher = creative)."},
+                    {"key": "num_ctx", "label": "Context Window", "val": str(self.config.num_ctx), "default": "32768", "desc": "Context size in tokens (Space cycles presets, Enter edits)."},
+                    {"key": "max_tokens", "label": "Max Output", "val": str(self.config.max_tokens), "default": "4096", "desc": "Maximum completion tokens per turn."},
+                    {"key": "connect", "label": "Endpoint Wizard", "val": "/connect", "default": "wizard", "desc": "Run backend discovery and model picker."},
+                ]),
+                ("Reasoning & Thoughts", [
+                    {"key": "thinking_level", "label": "Thinking Depth", "val": self.config.thinking_level.upper(), "default": "MEDIUM", "desc": "Reasoning effort sent to model (OFF, LOW, MEDIUM, HIGH)."},
+                    {"key": "summarize_thoughts", "label": "Thought Summaries", "val": "ON" if self.config.summarize_thoughts else "OFF", "default": "ON", "desc": "Summarize raw <think> traces into crisp 1-line updates."},
+                    {"key": "thought_summary_provider", "label": "Summary Provider", "val": self.config.thought_summary_provider or "(same)", "default": "(same)", "desc": "Provider for thought summarization (any provider, blank = active)."},
+                    {"key": "thought_summary_model", "label": "Summary Model", "val": self.config.thought_summary_model or "(auto small)", "default": "(auto small)", "desc": "Small/fast model for thought summaries (e.g. qwen3:1.7b, gemini-2.5-flash)."},
+                    {"key": "thought_summary_base_url", "label": "Summary Base URL", "val": self.config.thought_summary_base_url or "(preset)", "default": "(preset)", "desc": "Optional custom /v1 URL for the thought summary provider."},
+                    {"key": "thought_summary_api_key", "label": "Summary API Key", "val": "***" if self.config.thought_summary_api_key else "(inherit)", "default": "(inherit)", "desc": "Optional API key for the thought summary provider."},
+                ]),
+                ("Safety & Verification", [
+                    {"key": "execution_mode", "label": "Execution Mode", "val": self.config.execution_mode.upper(), "default": "BUILD", "desc": "AUTO (adaptive), DEFAULT, BUILD (edits enabled), or PLAN (read-only)."},
+                    {"key": "permission_mode", "label": "Permission Mode", "val": self.config.permission_mode.upper(), "default": "ASK", "desc": "Tool approval policy: ASK, AUTO-EDIT, or YOLO."},
+                    {"key": "auto_approve", "label": "Auto-Approve Edits", "val": "ON" if self.config.auto_approve else "OFF", "default": "OFF", "desc": "Skip confirmation prompts for file edits (shell commands still prompt)."},
+                    {"key": "auto_commit", "label": "Git Auto-Commit", "val": "ON" if self.config.auto_commit else "OFF", "default": "OFF", "desc": "Automatically commit each approved file edit locally."},
+                    {"key": "auto_verify_on_edit", "label": "Post-Edit Checks", "val": "ON" if self.config.auto_verify_on_edit else "OFF", "default": "ON", "desc": "Run fast syntax/lint diagnostics after file edits and report errors inline."},
+                    {"key": "auto_verify_gate", "label": "Verify Gate (.thule)", "val": "ON" if self.config.auto_verify_gate else "OFF", "default": "OFF", "desc": "Run .thule/verify.json checks before finishing build turns."},
+                    {"key": "tool_output_decay_turns", "label": "Tool Output Decay", "val": f"{self.config.tool_output_decay_turns} turns", "default": "4 turns", "desc": "Collapse old verbose tool outputs after N turns to save context."},
+                    {"key": "command_timeout", "label": "Shell Timeout", "val": f"{self.config.command_timeout}s", "default": "60s", "desc": "Maximum seconds a shell command may run."},
+                    {"key": "clear_allow", "label": "Always-Allow Rules", "val": f"{len(self.config.always_allow)} rules", "default": "0 rules", "desc": "Clear persisted tool/command prefix approvals."},
+                ]),
+                ("Appearance & UI", [
+                    {"key": "theme", "label": "Visual Theme", "val": self.config.theme, "default": "default", "desc": f"Cycle themes from {THEMES_DIR} (Space/Enter)."},
+                    {"key": "theme_editor", "label": "Theme Studio", "val": "Open Editor", "default": "-", "desc": "Edit colors, borders, diff style (split/unified), and layout."},
+                    {"key": "show_sidebar", "label": "Right Sidebar", "val": "ON" if self.config.show_sidebar else "OFF", "default": "ON", "desc": "Show OpenCode-style right sidebar (roadmap, context, modified files) when wide."},
+                    {"key": "sticky_topbar", "label": "Sticky Topbar & Scroll", "val": "ON" if self.config.sticky_topbar else "OFF", "default": "OFF", "desc": "Pin topbar permanently and use accelerated, cached viewport scrolling (/topbar)."},
+                    {"key": "stream", "label": "Stream Responses", "val": "ON" if self.config.stream else "OFF", "default": "ON", "desc": "Stream assistant tokens live to the terminal."},
+                    {"key": "mouse_support", "label": "Mouse Support", "val": "ON" if self.config.mouse_support else "OFF", "default": "ON", "desc": "Enable mouse clicks on tabs, lists, and menus."},
+                ]),
+                ("Web & Search", [
+                    {"key": "web_search_privacy", "label": "Privacy Mode", "val": "ON" if self.config.web_search_privacy else "OFF", "default": "OFF", "desc": "Route web search through SearXNG/SOCKS5 proxy with query gatekeeper."},
+                    {"key": "web_search_mode", "label": "Search Policy", "val": self.config.web_search_mode.upper(), "default": "AUTO", "desc": "Web tool policy: AUTO, FILTERED, ASK, or OFF."},
+                    {"key": "web_search_backend", "label": "Search Backend", "val": self.config.web_search_backend.upper(), "default": "AUTO", "desc": "Backend: AUTO, BRAVE, TAVILY, SEARXNG, or DDG."},
+                    {"key": "web_search_eagerness", "label": "Search Eagerness", "val": self.config.web_search_eagerness.upper(), "default": "HIGH", "desc": "How proactively the model searches for current facts (LOW, MEDIUM, HIGH)."},
+                    {"key": "web_search_api_key", "label": "Search API Key", "val": "***" if self.config.web_search_api_key else "(none)", "default": "(none)", "desc": "Brave or Tavily API key."},
+                    {"key": "web_search_searxng_url", "label": "SearXNG URL", "val": self.config.web_search_searxng_url or "(none)", "default": "(none)", "desc": "Self-hosted SearXNG base URL."},
+                    {"key": "web_search_proxy", "label": "Web Proxy", "val": self.config.web_search_proxy or "(none)", "default": "(none)", "desc": "SOCKS5/Tor/VPN proxy URL."},
+                    {"key": "web_search_gatekeeper_model", "label": "Gatekeeper Model", "val": self.config.web_search_gatekeeper_model or "(heuristics)", "default": "(heuristics)", "desc": "Optional small model to vet search queries."},
+                ]),
+                ("Plugins & Alerts", [
+                    {"key": "plugin_store", "label": "Plugin Store", "val": f"{plugin_cnt} installed", "default": "Open", "desc": "Browse, install, update, and configure plugins."},
+                    {"key": "plugin_store_repo", "label": "Store Repo", "val": store_repo_disp, "default": DEFAULT_PLUGIN_STORE_REPO, "desc": "GitHub repository for plugin catalog."},
+                    {"key": "plugin_store_branch", "label": "Store Branch", "val": self.config.plugin_store_branch or "main", "default": "main", "desc": "Branch or tag used when fetching plugins."},
+                    {"key": "plugin_store_token", "label": "GitHub Token", "val": "***" if self.config.plugin_store_token else "(none)", "default": "(none)", "desc": "Optional token for private repos / higher rate limits."},
+                    {"key": "auto_docs_skills", "label": "Docs & Skills Lookup", "val": "ON" if self.config.auto_docs_skills else "OFF", "default": "ON", "desc": "Allow AI to consult Docs/ and Skills/ on demand."},
+                    {"key": "notify_long_turns", "label": "Long-Turn Alerts", "val": "ON" if self.config.notify_long_turns else "OFF", "default": "OFF", "desc": "Bell/desktop notification when a turn exceeds threshold."},
+                    {"key": "notify_threshold_sec", "label": "Alert Threshold", "val": f"{self.config.notify_threshold_sec}s", "default": "15s", "desc": "Seconds before firing a long-turn alert."},
+                ]),
             ]
 
-            idx = idx % len(items)
-            cur = items[idx]
+            flat_rows: List[Dict[str, Any]] = []
+            for c_i, (c_name, c_items) in enumerate(categories):
+                is_open = (c_i == expanded_cat)
+                glyph = "▾" if is_open else "▸"
+                flat_rows.append({"kind": "cat", "cat_idx": c_i, "label": f"{glyph} [{c_i+1}] {c_name}", "val": f"{len(c_items)}", "items": c_items})
+                if is_open:
+                    for it in c_items:
+                        flat_rows.append({"kind": "item", "cat_idx": c_i, "item": it, "label": f"   {it['label']}", "val": it["val"]})
 
-            left_rows = [(it["label"], i == idx, it["val"]) for i, it in enumerate(items)]
-            right_blocks: List[Any] = [
-                f"[bold {self.colors['grad_start']}]{cur['label']}[/]  [dim](config.{cur['key']})[/]",
-                self._rule(),
-                f"[bold]Current Value:[/]  [{self.colors['grad_end']}]{cur['val']}[/]",
-                f"[bold]Default Value:[/]  [dim]{cur['default']}[/]",
-                "",
-                f"[bold {self.colors['accent']}]Description[/]",
-                cur["desc"],
-                "",
-                self._rule(),
-                f"[bold]Endpoint Probe:[/] {probe_status}",
-                f"[bold]Config File:[/]    [dim]{CONFIG_FILE}[/]",
-            ]
+            idx = idx % len(flat_rows)
+            cur_row = flat_rows[idx]
+            c = self.colors
+
+            left_rows = [(r["label"], i == idx, r["val"]) for i, r in enumerate(flat_rows)]
+            if cur_row["kind"] == "cat":
+                c_items = cur_row["items"]
+                cat_tbl = Table(box=self._table_box(), border_style=self._border_color(), header_style="bold", padding=(0, 1), expand=True)
+                cat_tbl.add_column("Setting", no_wrap=True)
+                cat_tbl.add_column("Value", overflow="ellipsis")
+                for it in c_items:
+                    cat_tbl.add_row(it["label"], str(it["val"]))
+                right_blocks: List[Any] = [
+                    f"[bold {c['grad_start']}]{categories[cur_row['cat_idx']][0]}[/]  [dim]({len(c_items)} settings)[/]",
+                    self._rule(),
+                    cat_tbl,
+                    "",
+                    f"[dim]Press Enter to toggle category · 1-6 or Tab to switch[/]",
+                ]
+            else:
+                cur = cur_row["item"]
+                right_blocks = [
+                    f"[bold {c['grad_start']}]{cur['label']}[/]  [dim]config.{cur['key']}[/]",
+                    self._rule(),
+                    f"  [dim]Value:[/]    [{c['accent']}]{cur['val']}[/]",
+                    f"  [dim]Default:[/]  [dim]{cur['default']}[/]",
+                    "",
+                    f"  {cur['desc']}",
+                    "",
+                    self._rule(),
+                    f"  [dim]Probe:[/]    {probe_status}",
+                    f"  [dim]Config:[/]   [dim]{CONFIG_FILE}[/]",
+                ]
 
             self._ui_render_split_frame(
-                "CONFIGURATION & RUNTIME SETTINGS",
-                f"{self.config.provider} @ {self.config.base_url}",
+                "SETTINGS",
+                f"{self.config.provider} · {self.config.model}",
                 left_rows,
                 right_blocks,
-                [("↑/↓", "nav"), ("Space/Enter", "edit/toggle"), ("p", "probe endpoint"), ("←/→", "tabs")],
+                [("↑/↓", "nav"), ("Enter/Space", "toggle/edit"), ("1-6/Tab", "category"), ("p", "probe"), ("←/→", "tabs")],
                 status_banner=status_msg,
             )
             status_msg = ""
 
             key = read_key()
             if key == "RESIZE":
+                continue
+            if key in ("1", "2", "3", "4", "5", "6"):
+                expanded_cat = int(key) - 1
+                idx = next((i for i, r in enumerate(flat_rows) if r["kind"] == "cat" and r["cat_idx"] == expanded_cat), 0)
+                continue
+            if key == "TAB":
+                expanded_cat = (expanded_cat + 1) % len(categories)
+                idx = next((i for i, r in enumerate(flat_rows) if r["kind"] == "cat" and r["cat_idx"] == expanded_cat), 0)
                 continue
             if key.startswith("MOUSE_CLICK:"):
                 parts_m = key.split(":")
@@ -14632,9 +14789,12 @@ class LocalAICLI:
                         return
                     if act and act.startswith("ROW:"):
                         clicked_i = int(act.split(":")[1])
-                        if 0 <= clicked_i < len(items):
+                        if 0 <= clicked_i < len(flat_rows):
                             idx = clicked_i
-                            if items[clicked_i]["key"] == "plugin_store":
+                            if flat_rows[clicked_i]["kind"] == "cat":
+                                c_i = flat_rows[clicked_i]["cat_idx"]
+                                expanded_cat = -1 if expanded_cat == c_i else c_i
+                            elif flat_rows[clicked_i]["item"]["key"] == "plugin_store":
                                 self.run_plugin_store()
                 continue
             if key == "LEFT":
@@ -14642,17 +14802,58 @@ class LocalAICLI:
             elif key == "RIGHT":
                 self.switch_tab(1)
             elif key == "UP":
-                idx = (idx - 1) % len(items)
+                idx = (idx - 1) % len(flat_rows)
             elif key == "DOWN":
-                idx = (idx + 1) % len(items)
+                idx = (idx + 1) % len(flat_rows)
             elif key in ("p", "P"):
                 ok, mods, msg = self._fetch_models_for(self.config.base_url, self.config.api_key)
-                probe_status = f"[{self.colors['ok'] if ok else self.colors['err']}]{msg}[/]"
+                probe_status = f"[{c['ok'] if ok else c['err']}]{msg}[/]"
                 status_msg = msg
             elif key in ("ENTER", " "):
+                if cur_row["kind"] == "cat":
+                    c_i = cur_row["cat_idx"]
+                    expanded_cat = -1 if expanded_cat == c_i else c_i
+                    continue
+                cur = cur_row["item"]
                 k = cur["key"]
                 if k == "theme":
                     self.config.theme = theme_names[(theme_names.index(self.config.theme) + 1) % len(theme_names)]
+                    self.console = Console(theme=self._rich_theme())
+                    self._invalidate_prompt_screen()
+                elif k == "theme_editor":
+                    self.open_theme_editor(self.config.theme)
+                    continue
+                elif k == "show_sidebar":
+                    self.config.show_sidebar = not self.config.show_sidebar
+                    self._invalidate_prompt_screen()
+                elif k == "sticky_topbar":
+                    self.config.sticky_topbar = not self.config.sticky_topbar
+                    self.scroll_offset = 0
+                    self._invalidate_prompt_screen()
+                elif k == "execution_mode":
+                    self._cycle_execution_mode()
+                elif k == "summarize_thoughts":
+                    self.config.summarize_thoughts = not self.config.summarize_thoughts
+                elif k == "thought_summary_provider":
+                    provs = [""] + list(KNOWN_PROVIDERS)
+                    cur_p = self.config.thought_summary_provider
+                    self.config.thought_summary_provider = provs[(provs.index(cur_p) + 1) % len(provs)] if cur_p in provs else ""
+                elif k == "thought_summary_model":
+                    self.config.thought_summary_model = self._prompt_line_field("Thought Summary Model (blank = auto small)", self.config.thought_summary_model).strip()
+                elif k == "thought_summary_base_url":
+                    self.config.thought_summary_base_url = self._prompt_line_field("Thought Summary Base URL (blank = preset)", self.config.thought_summary_base_url).strip().rstrip("/")
+                elif k == "thought_summary_api_key":
+                    self.config.thought_summary_api_key = self._prompt_line_field("Thought Summary API Key (blank = inherit)", self.config.thought_summary_api_key, mask=True)
+                elif k == "auto_verify_on_edit":
+                    self.config.auto_verify_on_edit = not self.config.auto_verify_on_edit
+                elif k == "auto_verify_gate":
+                    self.config.auto_verify_gate = not self.config.auto_verify_gate
+                elif k == "tool_output_decay_turns":
+                    val = self._prompt_line_field("Collapse tool outputs older than N turns (0 = off)", str(self.config.tool_output_decay_turns))
+                    try:
+                        self.config.tool_output_decay_turns = max(0, int(val))
+                    except ValueError:
+                        pass
                 elif k == "plugin_store":
                     self.run_plugin_store()
                     continue
@@ -14835,56 +15036,72 @@ class LocalAICLI:
             br_disp = self.config.plugin_store_branch or "main"
 
             if idx == 0:
+                inst_tbl = Table(box=self._table_box(), border_style=self._border_color(), header_style="bold", padding=(0, 1), expand=True)
+                inst_tbl.add_column("Plugin", no_wrap=True)
+                inst_tbl.add_column("Ver", width=8, no_wrap=True)
+                inst_tbl.add_column("State", width=8, no_wrap=True)
+                inst_tbl.add_column("Update", width=10, no_wrap=True)
+                if PLUGIN_REGISTRY.plugins:
+                    for slug, pmeta in sorted(PLUGIN_REGISTRY.plugins.items()):
+                        is_dis = slug in self.config.disabled_plugins
+                        st_txt = Text("OFF", style="dim") if is_dis else Text("ON", style=c["ok"])
+                        upd_info = updates_map.get(slug)
+                        upd_txt = Text(upd_info.get("version", "upd"), style=c["warn"]) if upd_info else Text("-", style="dim")
+                        inst_tbl.add_row(slug, str(pmeta.get("version", "?")), st_txt, upd_txt)
+                else:
+                    inst_tbl.add_row("[dim](none installed)[/]", "-", "-", "-")
+
+                avail_list = [e for e in catalog if e.get("slug") not in PLUGIN_REGISTRY.plugins]
+                avail_tbl = Table(box=self._table_box(), border_style=self._border_color(), header_style="bold", padding=(0, 1), expand=True)
+                avail_tbl.add_column("Available in Store", no_wrap=True)
+                avail_tbl.add_column("Description", overflow="ellipsis")
+                if avail_list:
+                    for e in avail_list[:6]:
+                        avail_tbl.add_row(str(e.get("slug", "")), str(e.get("description", ""))[:54])
+                else:
+                    avail_tbl.add_row("[dim](none / offline)[/]", f"[dim]{store_status}[/]")
+
                 right_blocks: List[Any] = [
-                    f"[bold {c['grad_start']}]Tooltip: Manage Plugins[/]",
+                    f"[bold {c['grad_start']}]Installed ({inst_count}) · Available ({avail_count}) · Updates ({upd_count})[/]",
                     self._rule(),
-                    "Install, enable, disable, update, and remove Thule plugins in a dedicated dual-pane manager:",
+                    inst_tbl,
                     "",
-                    f"  [bold {c['accent']}]• Left Pane (Installed Plugins):[/]",
-                    "    View all installed plugins, toggle ON/OFF with [bold]Enter/Space[/], update outdated plugins with [bold]u[/] (or [bold]U[/] for all), jump to config with [bold]c[/], or uninstall with [bold]d[/].",
+                    avail_tbl,
                     "",
-                    f"  [bold {c['accent']}]• Right Pane (Available Store Plugins):[/]",
-                    "    Browse plugins from your configured GitHub repo that have not been installed yet. Highlight any plugin to view its [bold]Description[/] and [bold]Author[/] in the bottom panel, and press [bold]Enter[/] or [bold]i[/] to download and hot-load it immediately.",
-                    "",
-                    f"  [bold {c['accent']}]• Safe Update System:[/]",
-                    "    Updates verify optional SHA-256 checksums and automatically roll back to the previous version if a newly downloaded plugin fails to load.",
-                    "",
-                    self._rule(),
-                    f"[bold]GitHub Store Repo:[/]  [{c['grad_end']}]{repo_disp}[/] [dim]@ {br_disp}[/]",
-                    f"[bold]Catalog Status:[/]     [dim]{store_status}[/]",
-                    f"[bold]Summary:[/]            {inst_count} installed · {avail_count} available · [{c['warn'] if upd_count else 'dim'}]{upd_count} update(s)[/]",
+                    f"[dim]Repo:[/] [{c['user']}]{repo_disp}[/] [dim]@ {br_disp} · {store_status}[/]",
                 ]
             else:
+                cfg_tbl = Table(box=self._table_box(), border_style=self._border_color(), header_style="bold", padding=(0, 1), expand=True)
+                cfg_tbl.add_column("Configurable Plugin", no_wrap=True)
+                cfg_tbl.add_column("Settings", width=10, justify="right")
+                cfg_rows = 0
+                for slug in sorted(PLUGIN_REGISTRY.plugins):
+                    specs = PLUGIN_REGISTRY.settings.get(slug) or []
+                    if specs:
+                        cfg_tbl.add_row(slug, str(len(specs)))
+                        cfg_rows += 1
+                if cfg_rows == 0:
+                    cfg_tbl.add_row("[dim](no configurable plugins)[/]", "0")
+
                 right_blocks = [
-                    f"[bold {c['grad_start']}]Tooltip: Configure Plugins[/]",
+                    f"[bold {c['grad_start']}]Plugin Configuration[/]",
                     self._rule(),
-                    "Customize per-plugin settings without editing code or JSON files manually:",
+                    cfg_tbl,
                     "",
-                    f"  [bold {c['accent']}]• Live Per-Plugin Settings:[/]",
-                    "    Select any installed plugin to edit its declared toggles, engine pickers, model overrides, API keys (masked), and numeric thresholds.",
-                    "",
-                    f"  [bold {c['accent']}]• Persisted Automatically:[/]",
-                    f"    All changes are atomically saved to [dim]{PLUGIN_CONFIG_FILE}[/] and take effect immediately on the next tool, command, or workflow run.",
-                    "",
-                    f"  [bold {c['accent']}]• Safe Defaults & Reset:[/]",
-                    "    Press [bold]x[/] to reset a single setting or [bold]R[/] to restore all defaults for a plugin.",
-                    "",
-                    self._rule(),
-                    f"[bold]Configurable Plugins:[/] [{c['ok'] if cfg_count else 'dim'}]{cfg_count} of {inst_count} installed[/]",
-                    f"[bold]Config Storage:[/]       [dim]{PLUGIN_CONFIG_FILE}[/]",
+                    f"[dim]Storage: {PLUGIN_CONFIG_FILE}[/]",
                 ]
 
             self._ui_render_split_frame(
                 "PLUGIN STORE",
-                "TOOLTIPS",
+                f"{inst_count} installed · {avail_count} store",
                 left_rows,
                 right_blocks,
                 [
                     ("↑/↓", "nav"),
                     ("Enter", "open"),
-                    ("g", "set GitHub repo"),
+                    ("g", "repo"),
                     ("u", "check updates"),
-                    ("Esc", "back to settings"),
+                    ("Esc", "back"),
                 ],
                 status_banner=status_msg,
             )
@@ -15030,7 +15247,7 @@ class LocalAICLI:
                 avail_w = max(6, left_inner_w - 2 - len(badge_str))
                 shown = (label[: avail_w - 1] + "…") if len(label) > avail_w else label
                 line = Text(no_wrap=True)
-                marker = "▶ " if (is_sel and focus == "left") else ("• " if is_sel else "  ")
+                marker = "▶ " if (is_sel and focus == "left") else ("● " if is_sel else "  ")
                 line.append(marker, style=f"bold {c['accent']}" if (is_sel and focus == "left") else "dim")
                 line.append(shown, style=f"bold {c['grad_start']}" if is_sel else "")
                 line.append(badge_str, style=b_style)
@@ -15094,7 +15311,7 @@ class LocalAICLI:
                 avail_w = max(6, right_inner_w - 2 - len(tag_badge))
                 shown = (label[: avail_w - 1] + "…") if len(label) > avail_w else label
                 line = Text(no_wrap=True)
-                marker = "▶ " if (is_sel and focus == "right") else ("• " if is_sel else "  ")
+                marker = "▶ " if (is_sel and focus == "right") else ("● " if is_sel else "  ")
                 line.append(marker, style=f"bold {c['accent']}" if (is_sel and focus == "right") else "dim")
                 line.append(shown, style=f"bold {c['grad_end']}" if is_sel else "")
                 line.append(tag_badge, style=f"bold {c['ok']}" if (is_sel and focus == "right") else "dim")
@@ -15459,7 +15676,7 @@ class LocalAICLI:
                                 disp = "ON" if v else "OFF"
                             else:
                                 disp = str(v) if str(v) != "" else "(blank)"
-                            right_blocks.append(f"  • [bold]{sp.label}:[/] [{c['grad_end']}]{disp}[/]")
+                            right_blocks.append(f"  ● [bold]{sp.label}:[/] [{c['grad_end']}]{disp}[/]")
                         if len(specs) > 12:
                             right_blocks.append(f"  [dim]... and {len(specs) - 12} more settings[/]")
                         right_blocks.append("")

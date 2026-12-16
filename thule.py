@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.7"
+__version__ = "1.1.8"
 
 import argparse
 import atexit
@@ -10227,27 +10227,41 @@ class LocalAICLI:
     def _render_empty_chat_welcome(self, chat_w: int, chat_h: int) -> List[str]:
         if chat_h < 3:
             return []
-        c = self.colors
         muted = self._muted_color()
-        cwd_short = str(Path.cwd()).replace(str(Path.home()), "~")
-        lines_spec = [
-            f"[bold {c['accent']}]Thule[/] [{muted}]· {self.config.provider}/{self.config.model} · {self.config.execution_mode.upper()}[/]",
-            f"[{muted}]workspace: {cwd_short}[/]",
-            "",
-            f"[{muted}]  /help[/]       list slash commands      [{muted}]@file[/]       attach workspace file",
-            f"[{muted}]  /models[/]     switch model or provider [{muted}]Tab[/]         switch agent / workflow",
-            f"[{muted}]  Shift+Tab[/]   toggle build / plan mode [{muted}]Ctrl+P[/]      open command palette",
+        pairs = [
+            ("/help", "list slash commands", "@file", "attach workspace file"),
+            ("/models", "switch model or provider", "Tab", "switch agent / workflow"),
+            ("Shift+Tab", "toggle build / plan mode", "Ctrl+P", "open command palette"),
         ]
-        out: List[str] = [""] if chat_h >= 8 else []
-        for raw_m in lines_spec:
+        guide_texts: List[Text] = []
+        if chat_w >= 72:
+            for k1, d1, k2, d2 in pairs:
+                t = Text(no_wrap=True)
+                t.append(f"{k1:<11}", style=f"bold {muted}")
+                t.append(f"{d1:<28}", style="")
+                t.append(f"{k2:<9}", style=f"bold {muted}")
+                t.append(d2, style="")
+                guide_texts.append(t)
+        else:
+            for k1, d1, k2, d2 in pairs:
+                for k, d in ((k1, d1), (k2, d2)):
+                    t = Text(no_wrap=True)
+                    t.append(f"{k:<11}", style=f"bold {muted}")
+                    t.append(d, style="")
+                    guide_texts.append(t)
+
+        block_w = max((gt.cell_len for gt in guide_texts), default=0)
+        left_pad = " " * max(0, (chat_w - block_w) // 2)
+        top_pad = max(0, (chat_h - len(guide_texts)) // 2)
+
+        out: List[str] = [""] * top_pad
+        for gt in guide_texts:
             if len(out) >= chat_h:
                 break
-            if not raw_m:
-                out.append("")
-                continue
-            t = Text.from_markup(raw_m)
-            t.truncate(chat_w, overflow="ellipsis")
-            out.append(self._render_single_line_ansi(t, chat_w))
+            row = Text(left_pad, no_wrap=True)
+            row.append_text(gt)
+            row.truncate(chat_w, overflow="ellipsis")
+            out.append(self._render_single_line_ansi(row, chat_w))
         return out
 
     def render_prompt_view(self, current_input: str = "", cursor: int = 0, force_full: bool = False) -> None:

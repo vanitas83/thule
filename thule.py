@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.5"
+__version__ = "1.1.6"
 
 import argparse
 import atexit
@@ -799,7 +799,7 @@ class ThuleMarkdown(Markdown):
     }
 
 DEFAULT_LAYOUT: Dict[str, Any] = {
-    "header_style": "default",     # "default" | "antigravity"
+    "header_style": "default",     # "default" | "antigravity" | "opencode"
     "header_align": "center",      # "left" | "center" | "right"
     "header_rule": "line",         # "line" | "none"
     "tab_separator": "   ",        # e.g. "   ", " | ", " · "
@@ -837,7 +837,7 @@ def sanitize_layout(raw: Any) -> Dict[str, Any]:
     ly = DEFAULT_LAYOUT.copy()
     if not isinstance(raw, dict):
         return ly
-    if str(raw.get("header_style", "")).lower() in ("default", "antigravity"):
+    if str(raw.get("header_style", "")).lower() in ("default", "antigravity", "opencode"):
         ly["header_style"] = str(raw["header_style"]).lower()
     if str(raw.get("header_align", "")).lower() in ("left", "center", "right"):
         ly["header_align"] = str(raw["header_align"]).lower()
@@ -1144,7 +1144,7 @@ class Config:
     thought_summary_api_key: str = ""
     # Verification, context, and OpenCode-style UI:
     show_sidebar: bool = True
-    sticky_topbar: bool = False
+    sticky_topbar: bool = True
     auto_verify_on_edit: bool = True
     auto_verify_gate: bool = False
     tool_output_decay_turns: int = 4
@@ -1450,7 +1450,7 @@ def seed_defaults() -> None:
             "diff_del_bg": "#2b171f",
             "diff_del_fg": "#d47f8d",
             "layout": {
-                "header_style": "antigravity",
+                "header_style": "opencode",
                 "header_align": "left",
                 "header_rule": "line",
                 "tab_separator": " · ",
@@ -5249,7 +5249,7 @@ class LocalAICLI:
             if role == "user" and content:
                 if self.chat_items:
                     self.chat_items.append(self._rule())
-                self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
+                self.chat_items.append(self._format_user_chat_item(content))
             elif role == "assistant" and content:
                 self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
                 self.chat_items.append(self._markdown(content))
@@ -6401,6 +6401,55 @@ class LocalAICLI:
                 line.append_text(info_rows[i])
                 line.truncate(w, overflow="ellipsis")
                 self.console.print(line)
+            if ly.get("header_rule", "line") != "none":
+                self.console.print(self._rule())
+            return
+
+        if ly.get("header_style") == "opencode":
+            all_tabs = get_all_tabs()
+            sess_label = (self.session_name or self.session_id[:12] or "new session").strip()
+            ctx_pct = self.get_context_usage_info()["pct_used"]
+            right_meta = f" {target_info} · {self.config.execution_mode.upper()} · {ctx_pct}%"
+            right_w = cell_len(right_meta)
+            left_prefix = f"◆ {sess_label}  "
+            tabs_budget = max(12, w - cell_len(left_prefix) - right_w)
+            st_i, en_i, has_l, has_r = self._compute_visible_tab_window(all_tabs, " · ", tabs_budget)
+            vis_tabs = all_tabs[st_i:en_i]
+
+            nav = Text(no_wrap=True)
+            nav.append("◆ ", style=f"bold {c['accent']}")
+            nav.append(sess_label, style="bold")
+            nav.append("  ", style="dim")
+            cursor_x = cell_len(left_prefix)
+            self._last_nav_hits = []
+            if has_l:
+                self._last_nav_hits.append((cursor_x + 1, cursor_x + 2, "__SCROLL_LEFT__"))
+                nav.append("◀ ", style=f"bold {c['accent']}")
+                cursor_x += 2
+            for i, t in enumerate(vis_tabs):
+                if i > 0:
+                    nav.append(" · ", style="dim")
+                    cursor_x += 3
+                label = t.upper() if t == self.active_tab else t.lower()
+                lbl_w = cell_len(label)
+                self._last_nav_hits.append((cursor_x + 1, cursor_x + lbl_w, t))
+                if t == self.active_tab:
+                    nav.append_text(universal_gradient_text(label, self.colors, cursor_x, w, bold=True))
+                else:
+                    nav.append(label, style="dim")
+                cursor_x += lbl_w
+            if has_r:
+                self._last_nav_hits.append((cursor_x + 1, cursor_x + 2, "__SCROLL_RIGHT__"))
+                nav.append(" ▶", style=f"bold {c['accent']}")
+                cursor_x += 2
+            pad = max(1, w - cursor_x - right_w)
+            nav.append(" " * pad)
+            nav.append(target_info, style="dim")
+            nav.append(" · ", style="dim")
+            nav.append(self.config.execution_mode.upper(), style=f"bold {c['accent']}")
+            nav.append(f" · {ctx_pct}%", style="dim")
+            nav.truncate(w, overflow="ellipsis")
+            self.console.print(nav)
             if ly.get("header_rule", "line") != "none":
                 self.console.print(self._rule())
             return
@@ -9860,6 +9909,13 @@ class LocalAICLI:
             visual_rows = [first_pref]
             cursor_row = 0
             cursor_col = cell_len(first_pref) + 1
+        elif buf == "" and len(visual_rows) == 1 and not ghost:
+            ph = "Ask anything, @file, or /command..."
+            rem = max(0, row_w - cell_len(first_pref))
+            if rem > 4:
+                p_fit = Text(ph)
+                p_fit.truncate(rem, overflow="ellipsis")
+                visual_rows[0] = f"{first_pref}\033[2m{p_fit.plain}\033[0m"
 
         if max_rows > 0 and len(visual_rows) > max_rows:
             win_start = max(0, min(cursor_row - max_rows + 1, len(visual_rows) - max_rows))
@@ -9875,8 +9931,15 @@ class LocalAICLI:
         muted = self._muted_color()
         ctx = self.get_context_usage_info()
         mcp_cnt = len(getattr(MCP_MANAGER, "servers", {}) or {})
-        plug_cnt = len(PLUGIN_REGISTRY.plugins) - len(self.config.disabled_plugins)
-        mod_cnt = len({cp.get("path", "") for cp in getattr(self, "checkpoints", []) if cp.get("path")})
+        plug_cnt = max(0, len(PLUGIN_REGISTRY.plugins) - len(self.config.disabled_plugins))
+        mod_files: List[str] = []
+        seen_mod: set = set()
+        for cp in reversed(getattr(self, "checkpoints", [])):
+            p = str(cp.get("path", "")).strip()
+            if p and p not in seen_mod:
+                seen_mod.add(p)
+                mod_files.append(p)
+        mod_cnt = len(mod_files)
         cp_cnt = len(getattr(self, "checkpoints", []))
 
         agents, _ = load_agents_and_workflows()
@@ -9892,18 +9955,31 @@ class LocalAICLI:
                 target_info = f"{self.config.provider}/{self.config.model}"
             role_lbl = f"agent:{self.config.active_name}"
         skills_str = ",".join(self.config.active_skills) if self.config.active_skills else "none"
+        think_lvl = str(getattr(self.config, "thinking_level", "off") or "off")
+
+        # Mini context usage bar
+        pct = max(0, min(100, int(ctx.get("pct_used", 0))))
+        bar_w = max(8, min(16, side_w - 14))
+        filled = int(round((pct / 100.0) * bar_w))
+        bar_col = c["err"] if pct >= 90 else (c["warn"] if pct >= 75 else c["accent"])
+        ctx_bar = f"[{bar_col}]{'█' * filled}[/][{muted}]{'░' * (bar_w - filled)}[/]"
 
         raw_entries: List[str] = [
             f"[bold {c['accent']}]{self.session_name or self.session_id[:16]}[/]  {self._mode_badge_markup()}",
             f"[{c['user']}]{target_info}[/]",
-            f"[{muted}]{role_lbl} · skills:{skills_str}[/]",
-            f"[{muted}]ctx {ctx['used_tokens']:,} ({ctx['pct_used']}%) · mod {mod_cnt} · cp {cp_cnt}[/]",
-            f"[{muted}]mcp {mcp_cnt} · plugins {max(0, plug_cnt)}[/]",
+            f"[{muted}]{role_lbl} · think:{think_lvl}[/]",
+            f"[{muted}]skills:{skills_str}[/]",
+            "",
+            f"[bold]Context[/]  {ctx_bar} [{muted}]{pct}%[/]",
+            f"[{muted}]{ctx['used_tokens']:,} / {ctx['num_ctx']:,} tok[/]",
+            f"[{muted}]mcp {mcp_cnt} · plugins {plug_cnt} · cp {cp_cnt}[/]",
         ]
+
         if self.tasks:
             done_c = sum(1 for t in self.tasks if t.get("status") == "done")
+            raw_entries.append("")
             raw_entries.append(f"[bold]Roadmap[/] [{muted}]({done_c}/{len(self.tasks)})[/]")
-            for t in self.tasks[: max(1, num_rows - len(raw_entries))]:
+            for t in self.tasks[: max(1, num_rows - len(raw_entries) - 3)]:
                 st = t.get("status", "pending")
                 title = str(t.get("title", "")).strip()
                 if st == "done":
@@ -9915,20 +9991,44 @@ class LocalAICLI:
                 else:
                     raw_entries.append(f"[{muted}]○ {title}[/]")
 
+        if mod_files and len(raw_entries) + 4 < num_rows:
+            raw_entries.append("")
+            raw_entries.append(f"[bold]Modified[/] [{muted}]({mod_cnt})[/]")
+            for mp in mod_files[: min(5, max(1, num_rows - len(raw_entries) - 3))]:
+                raw_entries.append(f"[{c['ok']}]M[/] [{muted}]{Path(mp).name}[/]")
+
+        footer_entries: List[str] = []
+        if num_rows - len(raw_entries) >= 3:
+            footer_entries = [
+                f"[{muted}]Ctrl+P palette · Ctrl+B sidebar[/]",
+                f"[{muted}]Shift+Tab mode · Ctrl+O expand[/]",
+            ]
+
         out: List[str] = []
-        for idx_r in range(num_rows):
-            if idx_r < len(raw_entries):
+        top_count = max(0, num_rows - len(footer_entries))
+        for idx_r in range(top_count):
+            if idx_r < len(raw_entries) and raw_entries[idx_r]:
                 t = Text.from_markup(raw_entries[idx_r])
                 t.truncate(side_w, overflow="ellipsis")
                 out.append(self._render_single_line_ansi(t, side_w))
             else:
                 out.append("")
-        return out
+        for f_entry in footer_entries:
+            t = Text.from_markup(f_entry)
+            t.truncate(side_w, overflow="ellipsis")
+            out.append(self._render_single_line_ansi(t, side_w))
+        return out[:num_rows]
 
     def _build_dynamic_zone(
-        self, current_input: str, cursor: int, width: int, height: int
+        self,
+        current_input: str,
+        cursor: int,
+        width: int,
+        height: int,
+        include_stream: bool = True,
+        with_sidebar: bool = True,
     ) -> Tuple[List[str], int, int]:
-        use_sidebar = bool(getattr(self.config, "show_sidebar", True)) and width >= 100
+        use_sidebar = with_sidebar and bool(getattr(self.config, "show_sidebar", True)) and width >= 100
         side_w = min(34, max(26, width // 4)) if use_sidebar else 0
         main_w = (width - side_w - 3) if use_sidebar else width
         row_w = max(16, main_w - 1)
@@ -10006,7 +10106,7 @@ class LocalAICLI:
 
         stream_rendered: List[str] = []
         stream_budget = max(0, above_budget - len(sp_rendered))
-        if self._streaming_block is not None and stream_budget > 0:
+        if include_stream and self._streaming_block is not None and stream_budget > 0:
             temp_console = Console(width=row_w, force_terminal=True, color_system=self.console.color_system, theme=self._rich_theme())
             with temp_console.capture() as cap:
                 temp_console.print(self._streaming_block)
@@ -10077,6 +10177,35 @@ class LocalAICLI:
         self._last_scroll_dir = direction
         return base + int(self._scroll_accel_level * 1.5)
 
+    def _format_user_chat_item(self, content: str) -> Text:
+        return Text.assemble(("▌ ", f"bold {self.colors['user']}"), (str(content), "bold"))
+
+    def _render_empty_chat_welcome(self, chat_w: int, chat_h: int) -> List[str]:
+        if chat_h < 3:
+            return []
+        c = self.colors
+        muted = self._muted_color()
+        cwd_short = str(Path.cwd()).replace(str(Path.home()), "~")
+        lines_spec = [
+            f"[bold {c['accent']}]Thule[/] [{muted}]· {self.config.provider}/{self.config.model} · {self.config.execution_mode.upper()}[/]",
+            f"[{muted}]workspace: {cwd_short}[/]",
+            "",
+            f"[{muted}]  /help[/]       list slash commands      [{muted}]@file[/]       attach workspace file",
+            f"[{muted}]  /models[/]     switch model or provider [{muted}]Tab[/]         switch agent / workflow",
+            f"[{muted}]  Shift+Tab[/]   toggle build / plan mode [{muted}]Ctrl+P[/]      open command palette",
+        ]
+        out: List[str] = [""] if chat_h >= 8 else []
+        for raw_m in lines_spec:
+            if len(out) >= chat_h:
+                break
+            if not raw_m:
+                out.append("")
+                continue
+            t = Text.from_markup(raw_m)
+            t.truncate(chat_w, overflow="ellipsis")
+            out.append(self._render_single_line_ansi(t, chat_w))
+        return out
+
     def render_prompt_view(self, current_input: str = "", cursor: int = 0, force_full: bool = False) -> None:
         sticky = bool(getattr(self.config, "sticky_topbar", False))
         if self._in_alt_screen and not sticky:
@@ -10088,16 +10217,30 @@ class LocalAICLI:
         width = max(20, self.console.width)
         height = max(8, self.console.height)
 
-        zone_lines, cursor_row_in_zone, cursor_col = self._build_dynamic_zone(
-            current_input, cursor, width, height
-        )
-
         if sticky:
+            use_sidebar = bool(getattr(self.config, "show_sidebar", True)) and width >= 100
+            side_w = min(34, max(26, width // 4)) if use_sidebar else 0
+            main_w = (width - side_w - 3) if use_sidebar else width
+            chat_w = max(20, main_w - 1)
+
+            zone_lines, cursor_row_in_zone, cursor_col = self._build_dynamic_zone(
+                current_input, cursor, main_w, height, include_stream=False, with_sidebar=False
+            )
             hdr_lines = self._render_header_to_ansi(width).rstrip("\r\n").split("\r\n")
             chat_h = max(1, height - len(hdr_lines) - len(zone_lines))
             all_chat_lines: List[str] = []
-            for item in self.chat_items:
-                all_chat_lines.extend(self._render_item_lines_cached(item, width))
+            if not self.chat_items and self._streaming_block is None:
+                all_chat_lines.extend(self._render_empty_chat_welcome(chat_w, chat_h))
+            else:
+                for item in self.chat_items:
+                    all_chat_lines.extend(self._render_item_lines_cached(item, chat_w))
+                if self._streaming_block is not None:
+                    stream_raw = self._render_item_to_ansi(self._streaming_block, chat_w)
+                    stream_lines = stream_raw.split("\r\n")
+                    if stream_lines and stream_lines[-1] == "":
+                        stream_lines.pop()
+                    all_chat_lines.extend(stream_lines)
+
             max_scroll = max(0, len(all_chat_lines) - chat_h)
             self.scroll_offset = max(0, min(self.scroll_offset, max_scroll))
             self._last_max_scroll = max_scroll
@@ -10107,7 +10250,24 @@ class LocalAICLI:
             vis_chat = all_chat_lines[start_idx:end_idx]
             if len(vis_chat) < chat_h:
                 vis_chat = vis_chat + ([""] * (chat_h - len(vis_chat)))
-            frame_lines = hdr_lines + vis_chat + zone_lines
+
+            body_lines = vis_chat + zone_lines
+            if use_sidebar:
+                side_lines = self._render_sidebar_lines(side_w, len(body_lines))
+                sep = self._render_single_line_ansi(Text(" │ ", style=self._border_color()), 3)
+                combined_body: List[str] = []
+                for b_ln, s_ln in zip(body_lines, side_lines):
+                    bt = Text.from_ansi(b_ln)
+                    if bt.cell_len > main_w:
+                        bt.truncate(main_w, overflow="crop")
+                        b_ln = self._render_single_line_ansi(bt, main_w)
+                        pad = max(0, main_w - bt.cell_len)
+                    else:
+                        pad = max(0, main_w - bt.cell_len)
+                    combined_body.append(f"{b_ln}{' ' * pad}{sep}{s_ln}")
+                body_lines = combined_body
+
+            frame_lines = hdr_lines + body_lines
             frame_lines = frame_lines[:height]
             cur_row_1based = max(1, min(height, len(hdr_lines) + len(vis_chat) + cursor_row_in_zone + 1))
             out = (
@@ -10122,6 +10282,10 @@ class LocalAICLI:
             self._prompt_needs_full_redraw = False
             self._last_prompt_width = width
             return
+
+        zone_lines, cursor_row_in_zone, cursor_col = self._build_dynamic_zone(
+            current_input, cursor, width, height
+        )
 
         header_sig = self._prompt_header_signature(width)
 
@@ -10195,8 +10359,6 @@ class LocalAICLI:
                 continue
             if key == "RESIZE":
                 self.render_prompt_view(buf, cursor, force_full=True)
-                continue
-            if key.startswith("MOUSE_CLICK:"):
                 continue
             prev_buf = buf
             if key == "LEFT":
@@ -10369,7 +10531,7 @@ class LocalAICLI:
 
                 if self.chat_items:
                     self.chat_items.append(self._rule())
-                self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {text}")
+                self.chat_items.append(self._format_user_chat_item(text))
                 self.render_prompt_view("", 0)
                 asyncio.run(self._run_prompt_interruptible(text))
                 self.save_session()
@@ -13262,7 +13424,7 @@ class LocalAICLI:
                 else:
                     if self.chat_items:
                         self.chat_items.append(self._rule())
-                    self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {queued_cmd}")
+                    self.chat_items.append(self._format_user_chat_item(queued_cmd))
                     current_prompt = queued_cmd
         last_reply = next((str(m.get("content", "")) for m in reversed(self.messages) if m.get("role") == "assistant" and m.get("content")), "")
         self._notify_turn_finished(time.monotonic() - turn_t0, last_reply)
@@ -14640,7 +14802,7 @@ class LocalAICLI:
                     if role == "user" and content:
                         if self.chat_items:
                             self.chat_items.append(self._rule())
-                        self.chat_items.append(f"[{self.colors['grad_start']}]>[/] {content}")
+                        self.chat_items.append(self._format_user_chat_item(content))
                     elif role == "assistant" and content:
                         self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
                         self.chat_items.append(self._markdown(content))

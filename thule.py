@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 
 import argparse
 import atexit
@@ -9957,23 +9957,33 @@ class LocalAICLI:
         skills_str = ",".join(self.config.active_skills) if self.config.active_skills else "none"
         think_lvl = str(getattr(self.config, "thinking_level", "off") or "off")
 
-        # Mini context usage bar
+        # Mini segmented context usage bar (OpenCode style)
         pct = max(0, min(100, int(ctx.get("pct_used", 0))))
-        bar_w = max(8, min(16, side_w - 14))
+        bar_w = max(10, min(18, side_w - 8))
         filled = int(round((pct / 100.0) * bar_w))
         bar_col = c["err"] if pct >= 90 else (c["warn"] if pct >= 75 else c["accent"])
-        ctx_bar = f"[{bar_col}]{'█' * filled}[/][{muted}]{'░' * (bar_w - filled)}[/]"
+        ctx_bar = f"[{bar_col}]{'▮' * filled}[/][{muted}]{'▯' * (bar_w - filled)}[/]"
 
+        mcp_names = list((getattr(MCP_MANAGER, "servers", {}) or {}).keys())
         raw_entries: List[str] = [
-            f"[bold {c['accent']}]{self.session_name or self.session_id[:16]}[/]  {self._mode_badge_markup()}",
+            f"[bold]{self.session_name or self.session_id[:16]}[/]  {self._mode_badge_markup()}",
             f"[{c['user']}]{target_info}[/]",
             f"[{muted}]{role_lbl} · think:{think_lvl}[/]",
-            f"[{muted}]skills:{skills_str}[/]",
             "",
-            f"[bold]Context[/]  {ctx_bar} [{muted}]{pct}%[/]",
-            f"[{muted}]{ctx['used_tokens']:,} / {ctx['num_ctx']:,} tok[/]",
-            f"[{muted}]mcp {mcp_cnt} · plugins {plug_cnt} · cp {cp_cnt}[/]",
+            f"[bold]Context[/]",
+            f"[{muted}]{ctx['used_tokens']:,} tokens ({pct}% used)[/]",
+            f"{ctx_bar}",
+            "",
+            f"[bold]MCP[/]",
         ]
+        if mcp_names:
+            for m_name in mcp_names[:4]:
+                raw_entries.append(f"[{c['ok']}]•[/] {m_name} [{muted}]Connected[/]")
+            if len(mcp_names) > 4:
+                raw_entries.append(f"[{muted}]  +{len(mcp_names) - 4} more[/]")
+        else:
+            raw_entries.append(f"[{muted}]No MCP servers[/]")
+        raw_entries.append(f"[{muted}]plugins {plug_cnt} · skills {skills_str}[/]")
 
         if self.tasks:
             done_c = sum(1 for t in self.tasks if t.get("status") == "done")
@@ -9999,9 +10009,10 @@ class LocalAICLI:
 
         footer_entries: List[str] = []
         if num_rows - len(raw_entries) >= 3:
+            cwd_disp = str(Path.cwd()).replace(str(Path.home()), "~")
             footer_entries = [
-                f"[{muted}]Ctrl+P palette · Ctrl+B sidebar[/]",
-                f"[{muted}]Shift+Tab mode · Ctrl+O expand[/]",
+                f"[{muted}]{cwd_disp}[/]",
+                f"[{c['ok']}]•[/] [bold]Thule[/] [{muted}]{__version__}[/]",
             ]
 
         out: List[str] = []
@@ -10061,7 +10072,8 @@ class LocalAICLI:
                 t.truncate(row_w, overflow="ellipsis")
                 ac_lines.append(self._render_single_line_ansi(t, row_w))
 
-        # 3. Rule + status line
+        # 3. Rule + OpenCode-style composer metadata & footer
+        is_oc_style = (self.layout.get("header_style") == "opencode" or self.layout.get("chat_style") == "cli")
         rule_line = self._render_single_line_ansi(self._rule(), main_w)
         cwd_short = Path.cwd().name
         git_info = get_git_summary()
@@ -10079,11 +10091,36 @@ class LocalAICLI:
             done_r = sum(1 for t in self.tasks if t.get("status") == "done")
             roadmap_seg = f"[dim] · roadmap:{done_r}/{len(self.tasks)}[/]"
         scroll_seg = f"[{self.colors['warn']}] · ↑{self.scroll_offset}L[/]" if (getattr(self.config, "sticky_topbar", False) and self.scroll_offset > 0) else ""
-        status_text = Text.from_markup(
-            f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}{scroll_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
-        )
-        status_text.truncate(row_w, overflow="ellipsis")
-        status_line = self._render_single_line_ansi(status_text, row_w)
+        if is_oc_style:
+            em = self.config.execution_mode.lower()
+            bar_c = self.colors["warn"] if em == "plan" else (self.colors["grad_end"] if em == "auto" else self.colors["accent"])
+            think_s = f" · {self.config.thinking_level}" if self.config.thinking_level != "off" else ""
+            meta_t = Text.from_markup(
+                f"[{bar_c}]┃[/] {mode_badge}  [bold]{self.config.model}[/] [dim]{self.config.provider}{think_s}[/]"
+            )
+            meta_t.truncate(row_w, overflow="ellipsis")
+            meta_line = self._render_single_line_ansi(meta_t, row_w)
+            left_s = f"[dim]{cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}{scroll_seg}"
+            right_s = "[dim]tab agents  shift+tab mode  ctrl+p commands[/]"
+            lt = Text.from_markup(left_s)
+            rt = Text.from_markup(right_s)
+            if lt.cell_len + rt.cell_len + 2 <= row_w:
+                gap = " " * (row_w - lt.cell_len - rt.cell_len)
+                status_text = Text.from_markup(f"{left_s}{gap}{right_s}")
+            else:
+                status_text = Text.from_markup(f"{left_s}  {right_s}")
+            status_text.truncate(row_w, overflow="ellipsis")
+            status_line = self._render_single_line_ansi(status_text, row_w)
+            composer_prefix_rows = [rule_line]
+            composer_suffix_rows = [meta_line, status_line]
+        else:
+            status_text = Text.from_markup(
+                f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}{scroll_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
+            )
+            status_text.truncate(row_w, overflow="ellipsis")
+            status_line = self._render_single_line_ansi(status_text, row_w)
+            composer_prefix_rows = [rule_line, status_line]
+            composer_suffix_rows = []
 
         # 4. Live multi-step checklist, spinners/progress bars, and streaming preview above divider
         above_budget = max(0, max_zone_rows - (2 + len(input_lines) + len(ac_lines)))
@@ -10130,7 +10167,7 @@ class LocalAICLI:
             else:
                 stream_rendered = s_clean
 
-        zone_lines = stream_rendered + sp_rendered + [rule_line, status_line] + input_lines + ac_lines
+        zone_lines = stream_rendered + sp_rendered + composer_prefix_rows + input_lines + composer_suffix_rows + ac_lines
         if use_sidebar:
             side_lines = self._render_sidebar_lines(side_w, len(zone_lines))
             sep = self._render_single_line_ansi(Text(" │ ", style=self._border_color()), 3)
@@ -10141,7 +10178,7 @@ class LocalAICLI:
                 pad = max(0, main_w - zt.cell_len)
                 combined_zone.append(f"{z_ln}{' ' * pad}{sep}{s_ln}")
             zone_lines = combined_zone
-        cursor_row_in_zone = len(stream_rendered) + len(sp_rendered) + 2 + in_cur_row
+        cursor_row_in_zone = len(stream_rendered) + len(sp_rendered) + len(composer_prefix_rows) + in_cur_row
         cursor_col_1based = max(1, min(main_w, in_cur_col))
         return zone_lines, cursor_row_in_zone, cursor_col_1based
 
@@ -10177,7 +10214,14 @@ class LocalAICLI:
         self._last_scroll_dir = direction
         return base + int(self._scroll_accel_level * 1.5)
 
-    def _format_user_chat_item(self, content: str) -> Text:
+    def _format_user_chat_item(self, content: str) -> Any:
+        if self.layout.get("header_style") == "opencode" or self.layout.get("chat_style") == "cli":
+            ts = datetime.now().strftime("%I:%M %p").lstrip("0")
+            bar_c = self.colors.get("user", self.colors["accent"])
+            return Group(
+                Text.assemble(("┃ ", f"bold {bar_c}"), (str(content), "bold")),
+                Text.assemble(("┃ ", f"bold {bar_c}"), (ts, "dim")),
+            )
         return Text.assemble(("▌ ", f"bold {self.colors['user']}"), (str(content), "bold"))
 
     def _render_empty_chat_welcome(self, chat_w: int, chat_h: int) -> List[str]:
@@ -10254,16 +10298,23 @@ class LocalAICLI:
             body_lines = vis_chat + zone_lines
             if use_sidebar:
                 side_lines = self._render_sidebar_lines(side_w, len(body_lines))
-                sep = self._render_single_line_ansi(Text(" │ ", style=self._border_color()), 3)
+                sep_track = self._render_single_line_ansi(Text(" │ ", style=self._border_color()), 3)
+                sep_thumb = self._render_single_line_ansi(Text(" ┃ ", style=self.colors["accent"]), 3)
+                thumb_start = -1
+                thumb_end = -1
+                if max_scroll > 0 and len(all_chat_lines) > 0:
+                    thumb_h = max(1, int(round((chat_h / len(all_chat_lines)) * chat_h)))
+                    ratio = 1.0 - (self.scroll_offset / max_scroll)
+                    thumb_start = int(round(ratio * max(0, chat_h - thumb_h)))
+                    thumb_end = thumb_start + thumb_h
                 combined_body: List[str] = []
-                for b_ln, s_ln in zip(body_lines, side_lines):
+                for row_idx, (b_ln, s_ln) in enumerate(zip(body_lines, side_lines)):
                     bt = Text.from_ansi(b_ln)
                     if bt.cell_len > main_w:
                         bt.truncate(main_w, overflow="crop")
                         b_ln = self._render_single_line_ansi(bt, main_w)
-                        pad = max(0, main_w - bt.cell_len)
-                    else:
-                        pad = max(0, main_w - bt.cell_len)
+                    pad = max(0, main_w - bt.cell_len)
+                    sep = sep_thumb if (thumb_start <= row_idx < thumb_end) else sep_track
                     combined_body.append(f"{b_ln}{' ' * pad}{sep}{s_ln}")
                 body_lines = combined_body
 
@@ -12955,6 +13006,7 @@ class LocalAICLI:
                         self.chat_items.append(f"[{self.colors['err']}]Blocked by BeforeLLMRequest hook: {req_reason}[/]")
                         return f"Blocked by BeforeLLMRequest hook: {req_reason}"
 
+                    req_t0 = time.monotonic()
                     try:
                         if self.config.stream:
                             msg = await self._stream_completion(
@@ -13025,6 +13077,11 @@ class LocalAICLI:
                         final_assistant_text = clean
                         self.chat_items.append(f"[{self.colors['grad_start']}]{label}:[/]")
                         self.chat_items.append(self._markdown(clean))
+                        if not tool_calls:
+                            elapsed_s = max(0.1, time.monotonic() - req_t0)
+                            mode_lbl = self.config.execution_mode.capitalize()
+                            em_c = self.colors["warn"] if self.config.execution_mode == "plan" else self.colors["accent"]
+                            self.chat_items.append(f"[{em_c}]■[/] [dim]{mode_lbl} · {model_name} · {elapsed_s:.1f}s[/]")
                         if self.active_tab == "prompt":
                             self.render_prompt_view("", 0)
 

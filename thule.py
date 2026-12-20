@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.8"
+__version__ = "1.1.9"
 
 import argparse
 import atexit
@@ -13,6 +13,7 @@ import difflib
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import select
 import os
@@ -30,6 +31,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
 
 import httpx
 from rich.align import Align
@@ -327,61 +329,398 @@ def _thule_excepthook(exc_type, exc_value, exc_tb):
 
 sys.excepthook = _thule_excepthook
 
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"})
+_IMAGE_MIME_BY_EXT: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+_CLIP_IMG_SEQ = 0
+
+
+def _detect_image_mime(raw: bytes, ext_hint: str = "") -> Tuple[str, str]:
+    """Detect image MIME type and canonical file extension from magic bytes or extension."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if raw.startswith(b"BM"):
+        return "image/bmp", "bmp"
+    if raw.startswith((b"II*\x00", b"MM\x00*")):
+        return "image/tiff", "tiff"
+    ext = ext_hint.lower().strip()
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+    mime = _IMAGE_MIME_BY_EXT.get(ext, "image/png")
+    canon_ext = "jpg" if mime == "image/jpeg" else mime.split("/")[-1]
+    return mime, canon_ext
+
+
+def _is_image_file(path: Path) -> bool:
+    """Return True if path points to a supported image file (by extension or magic bytes)."""
+    if not path.is_file():
+        return False
+    if path.suffix.lower() in IMAGE_EXTENSIONS:
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+        return (
+            head.startswith(b"\x89PNG\r\n\x1a\n")
+            or head.startswith(b"\xff\xd8\xff")
+            or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            or head.startswith((b"GIF87a", b"GIF89a"))
+        )
+    except Exception:
+        return False
+
+
+def _message_content_to_text(content: Any, include_image_placeholders: bool = True) -> str:
+    """Safely render either a string or OpenAI multimodal content list into plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts: List[str] = []
+        img_count = 0
+        for blk in content:
+            if isinstance(blk, dict):
+                btype = blk.get("type")
+                if btype == "text":
+                    t = str(blk.get("text") or "")
+                    if t:
+                        texts.append(t)
+                elif btype in ("image_url", "image"):
+                    img_count += 1
+            elif isinstance(blk, str) and blk:
+                texts.append(blk)
+        joined = "\n".join(texts).strip()
+        if include_image_placeholders and img_count > 0:
+            tag = "[1 image]" if img_count == 1 else f"[{img_count} images]"
+            return f"{joined} {tag}".strip() if joined else tag
+        return joined
+    return str(content)
+
+
+def _estimate_message_tokens(msg: Dict[str, Any]) -> int:
+    """Estimate token count for a chat message without blowing up on base64 image payloads."""
+    content = msg.get("content")
+    toks = 4
+    if isinstance(content, str):
+        toks += len(content) // 4
+    elif isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict):
+                btype = blk.get("type")
+                if btype == "text":
+                    toks += len(str(blk.get("text") or "")) // 4
+                elif btype in ("image_url", "image"):
+                    # Vision encoders typically consume ~256-1024 tokens per image, not len(base64)//4
+                    toks += 512
+                else:
+                    toks += len(str(blk)) // 4
+            else:
+                toks += len(str(blk)) // 4
+    elif content is not None:
+        toks += len(str(content)) // 4
+    tcs = msg.get("tool_calls")
+    if tcs:
+        try:
+            toks += len(json.dumps(tcs)) // 4
+        except Exception:
+            toks += len(str(tcs)) // 4
+    return toks
+
+
+def _encode_image_bytes_for_vision(
+    raw: bytes,
+    *,
+    ext_hint: str = "png",
+    max_dim: int = 2048,
+) -> Tuple[str, Dict[str, Any]]:
+    """Normalize image bytes to a Vision-compatible data URL (PNG/JPEG) for Strata & Ollama."""
+    mime, canon_ext = _detect_image_mime(raw, ext_hint)
+    meta: Dict[str, Any] = {
+        "mime": mime,
+        "ext": canon_ext,
+        "bytes": len(raw),
+        "width": 0,
+        "height": 0,
+        "resized": False,
+    }
+    out_bytes = raw
+    out_mime = mime
+
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+            meta["width"] = w
+            meta["height"] = h
+            needs_resize = max(w, h) > max_dim
+            # Normalize BMP/TIFF/GIF/WebP or unusual color modes to PNG/JPEG so every Ollama & Strata build decodes cleanly
+            needs_convert = (out_mime not in ("image/png", "image/jpeg")) or (im.mode not in ("RGB", "RGBA", "L"))
+            is_huge_raw = len(raw) > 4_000_000
+
+            if needs_resize or needs_convert or is_huge_raw:
+                work = im.copy()
+                if needs_resize:
+                    work.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                    meta["width"], meta["height"] = work.size
+                    meta["resized"] = True
+                buf = io.BytesIO()
+                has_alpha = work.mode in ("RGBA", "LA") or ("transparency" in work.info)
+                if (out_mime == "image/jpeg" or (is_huge_raw and not has_alpha)) and not has_alpha:
+                    if work.mode != "RGB":
+                        work = work.convert("RGB")
+                    work.save(buf, format="JPEG", quality=90, optimize=True)
+                    out_mime = "image/jpeg"
+                    meta["ext"] = "jpg"
+                else:
+                    if work.mode not in ("RGB", "RGBA"):
+                        work = work.convert("RGBA" if has_alpha else "RGB")
+                    work.save(buf, format="PNG", optimize=True)
+                    out_mime = "image/png"
+                    meta["ext"] = "png"
+                out_bytes = buf.getvalue()
+                meta["mime"] = out_mime
+                meta["bytes"] = len(out_bytes)
+    except Exception:
+        pass
+
+    b64 = base64.b64encode(out_bytes).decode("ascii")
+    return f"data:{out_mime};base64,{b64}", meta
+
+
+def _load_image_for_vision(
+    img_path: Path,
+    *,
+    max_dim: int = 2048,
+    max_bytes: int = 25_000_000,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], Optional[str]]:
+    """Load an image file into an OpenAI/Strata/Ollama image_url content block."""
+    if not img_path.is_file():
+        return None, {}, f"Image file not found: {img_path}"
+    try:
+        st_size = img_path.stat().st_size
+    except Exception as exc:
+        return None, {}, f"Cannot stat image {img_path}: {exc}"
+    if st_size <= 0:
+        return None, {}, f"Image file is empty: {img_path}"
+    if st_size > max_bytes:
+        return None, {}, f"Image file too large ({st_size / (1024 * 1024):.1f} MB > {max_bytes // (1024 * 1024)} MB): {img_path.name}"
+    try:
+        raw = img_path.read_bytes()
+    except Exception as exc:
+        return None, {}, f"Failed to read image {img_path}: {exc}"
+    data_url, meta = _encode_image_bytes_for_vision(raw, ext_hint=img_path.suffix, max_dim=max_dim)
+    meta["name"] = img_path.name
+    meta["path"] = str(img_path)
+    return {"type": "image_url", "image_url": {"url": data_url}}, meta, None
+
+
+def _parse_single_image_token(tok: str) -> Optional[Path]:
+    """Try to resolve a pasted token (path, quoted path, @path, or file:// URI) to an existing image file."""
+    s = tok.strip()
+    if not s:
+        return None
+    if s.startswith("@"):
+        s = s[1:].strip()
+    if (len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"')):
+        s = s[1:-1]
+    if s.lower().startswith("file://"):
+        parsed = urlparse(s)
+        s = unquote(parsed.path or "")
+        if os.name == "nt" and len(s) >= 3 and s[0] == "/" and s[2] == ":":
+            s = s[1:]
+    else:
+        # Handle shell-escaped spaces from terminal drag-and-drop (e.g. /path/my\ photo.png)
+        if "\\ " in s and not Path(s).exists():
+            s = s.replace("\\ ", " ")
+    if not s:
+        return None
+    try:
+        p = Path(s).expanduser()
+        if not p.is_absolute():
+            p = (Path.cwd() / p)
+        p = p.resolve()
+        if _is_image_file(p):
+            return p
+    except Exception:
+        return None
+    return None
+
+
+def _extract_image_paths_from_text(text: str) -> List[Path]:
+    """If pasted text consists solely of one or more local image file paths/URIs, return them."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 4096:
+        return []
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        return []
+    # Strip GNOME/KDE file manager copy header ("copy" / "cut")
+    if lines[0].lower() in ("copy", "cut") and len(lines) > 1:
+        lines = lines[1:]
+
+    paths: List[Path] = []
+    for ln in lines:
+        p = _parse_single_image_token(ln)
+        if p is not None:
+            paths.append(p)
+            continue
+        # Multiple drag-and-dropped paths on one line separated by spaces (possibly shell-quoted)
+        try:
+            parts = shlex.split(ln)
+        except Exception:
+            parts = []
+        if len(parts) > 1:
+            sub_paths: List[Path] = []
+            for part in parts:
+                sp = _parse_single_image_token(part)
+                if sp is None:
+                    sub_paths = []
+                    break
+                sub_paths.append(sp)
+            if sub_paths:
+                paths.extend(sub_paths)
+                continue
+        return []
+    return paths
+
+
 def _try_paste_clipboard_image() -> Optional[str]:
-    image_bytes = None
+    """Read an image (or copied image file paths) from the system clipboard across Linux, macOS, and Windows."""
+    global _CLIP_IMG_SEQ
+    image_bytes: Optional[bytes] = None
     image_ext = "png"
+    copied_paths: List[Path] = []
+
     if shutil.which("wl-paste"):
         try:
-            types_res = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=0.6)
-            if types_res.returncode == 0:
-                avail = set(types_res.stdout.splitlines())
-                for mime in ("image/png", "image/jpeg", "image/webp"):
-                    if mime in avail or not avail:
-                        img_res = subprocess.run(["wl-paste", "--no-newline", "--type", mime], capture_output=True, timeout=1.5)
-                        if img_res.returncode == 0 and img_res.content:
-                            image_bytes = img_res.content
-                            image_ext = "jpg" if mime == "image/jpeg" else mime.split("/")[-1]
-                            break
+            types_res = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=0.8)
+            avail = {t.strip() for t in types_res.stdout.splitlines() if t.strip()} if types_res.returncode == 0 else set()
+            for mime in ("image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif", "image/tiff"):
+                if mime in avail or not avail:
+                    img_res = subprocess.run(["wl-paste", "--no-newline", "--type", mime], capture_output=True, timeout=2.0)
+                    if img_res.returncode == 0 and img_res.stdout:
+                        image_bytes = img_res.stdout
+                        _, image_ext = _detect_image_mime(image_bytes, mime.split("/")[-1])
+                        break
+            if not image_bytes:
+                for uri_mime in ("text/uri-list", "x-special/gnome-copied-files"):
+                    if uri_mime in avail:
+                        u_res = subprocess.run(["wl-paste", "--no-newline", "--type", uri_mime], capture_output=True, text=True, timeout=1.0)
+                        if u_res.returncode == 0 and u_res.stdout:
+                            copied_paths = _extract_image_paths_from_text(u_res.stdout)
+                            if copied_paths:
+                                break
         except Exception:
             pass
-    if not image_bytes and shutil.which("xclip"):
+
+    if not image_bytes and not copied_paths and shutil.which("xclip"):
         try:
-            img_res = subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True, timeout=1.5)
-            if img_res.returncode == 0 and img_res.content:
-                image_bytes = img_res.content
-                image_ext = "png"
+            tgt_res = subprocess.run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], capture_output=True, text=True, timeout=0.8)
+            avail = {t.strip() for t in tgt_res.stdout.splitlines() if t.strip()} if tgt_res.returncode == 0 else set()
+            for mime in ("image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif", "image/tiff"):
+                if mime in avail or not avail:
+                    img_res = subprocess.run(["xclip", "-selection", "clipboard", "-t", mime, "-o"], capture_output=True, timeout=2.0)
+                    if img_res.returncode == 0 and img_res.stdout:
+                        image_bytes = img_res.stdout
+                        _, image_ext = _detect_image_mime(image_bytes, mime.split("/")[-1])
+                        break
+            if not image_bytes:
+                for uri_mime in ("text/uri-list", "x-special/gnome-copied-files"):
+                    if uri_mime in avail:
+                        u_res = subprocess.run(["xclip", "-selection", "clipboard", "-t", uri_mime, "-o"], capture_output=True, text=True, timeout=1.0)
+                        if u_res.returncode == 0 and u_res.stdout:
+                            copied_paths = _extract_image_paths_from_text(u_res.stdout)
+                            if copied_paths:
+                                break
         except Exception:
             pass
-    if not image_bytes and shutil.which("pngpaste"):
+
+    if not image_bytes and not copied_paths and shutil.which("pngpaste"):
         try:
             tmp_mac = BASE_DIR / "Artifacts" / f".clip_{os.getpid()}.png"
             tmp_mac.parent.mkdir(parents=True, exist_ok=True)
-            res = subprocess.run(["pngpaste", str(tmp_mac)], capture_output=True, timeout=1.5)
-            if res.returncode == 0 and tmp_mac.exists():
+            res = subprocess.run(["pngpaste", str(tmp_mac)], capture_output=True, timeout=2.0)
+            if res.returncode == 0 and tmp_mac.exists() and tmp_mac.stat().st_size > 0:
                 image_bytes = tmp_mac.read_bytes()
                 image_ext = "png"
             tmp_mac.unlink(missing_ok=True)
         except Exception:
             pass
-    if not image_bytes and os.name == "nt":
+
+    if not image_bytes and not copied_paths and sys.platform == "darwin" and shutil.which("osascript"):
+        try:
+            tmp_mac = BASE_DIR / "Artifacts" / f".clip_{os.getpid()}.png"
+            tmp_mac.parent.mkdir(parents=True, exist_ok=True)
+            osa = (
+                f'set f to POSIX file "{tmp_mac}"\n'
+                'try\n'
+                '  set d to the clipboard as «class PNGf»\n'
+                '  set fh to open for access f with write permission\n'
+                '  write d to fh\n'
+                '  close access fh\n'
+                'on error\n'
+                '  try\n'
+                '    return POSIX path of (the clipboard as alias)\n'
+                '  end try\n'
+                'end try'
+            )
+            res = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=2.0)
+            if tmp_mac.exists() and tmp_mac.stat().st_size > 0:
+                image_bytes = tmp_mac.read_bytes()
+                image_ext = "png"
+            elif res.returncode == 0 and res.stdout.strip():
+                copied_paths = _extract_image_paths_from_text(res.stdout)
+            tmp_mac.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if not image_bytes and not copied_paths and os.name == "nt":
         try:
             tmp_win = BASE_DIR / "Artifacts" / f".clip_{os.getpid()}.png"
             tmp_win.parent.mkdir(parents=True, exist_ok=True)
-            ps = f"Add-Type -AssemblyName System.Windows.Forms; $img=[Windows.Forms.Clipboard]::GetImage(); if($img){{$img.Save('{tmp_win}',[Drawing.Imaging.ImageFormat]::Png)}}"
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, timeout=2.0)
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$img=[Windows.Forms.Clipboard]::GetImage(); "
+                f"if($img){{$img.Save('{tmp_win}',[Drawing.Imaging.ImageFormat]::Png)}} "
+                "else { $files=[Windows.Forms.Clipboard]::GetFileDropList(); if($files){ $files -join [Environment]::NewLine } }"
+            )
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=2.5)
             if tmp_win.exists() and tmp_win.stat().st_size > 0:
                 image_bytes = tmp_win.read_bytes()
                 image_ext = "png"
+            elif res.returncode == 0 and res.stdout.strip():
+                copied_paths = _extract_image_paths_from_text(res.stdout)
             tmp_win.unlink(missing_ok=True)
         except Exception:
             pass
+
     if image_bytes:
         art_dir = BASE_DIR / "Artifacts"
         art_dir.mkdir(parents=True, exist_ok=True)
-        img_name = f"pasted_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{image_ext}"
+        _CLIP_IMG_SEQ += 1
+        img_name = f"pasted_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_CLIP_IMG_SEQ:02d}.{image_ext}"
         img_path = art_dir / img_name
         img_path.write_bytes(image_bytes)
-        return f"PASTE:@{img_path} "
+        return f"PASTE_IMG:{img_path}"
+    if copied_paths:
+        return "PASTE_IMG:" + "\n".join(str(p) for p in copied_paths)
     return None
 
 
@@ -510,6 +849,9 @@ def _read_key_windows(timeout: Optional[float] = None) -> str:
     }
     if ch in ctrl_map:
         if ch == "\x16":
+            img_paste = _try_paste_clipboard_image()
+            if img_paste:
+                return img_paste
             pasted = read_clipboard()
             if pasted:
                 return f"PASTE:{pasted}"
@@ -575,11 +917,11 @@ def read_key(timeout: Optional[float] = None) -> str:
             return "PASTE:" + decoded
         # === END BRACKETED PASTE BLOCK ===
 
-        if raw == b"\x16":
+        if raw in (b"\x16", b"\x1b[118;5u", b"\x1b[27;5;118~", b"\x1b[118;6u", b"\x1b[86;6u", b"\x1b[27;6;86~", b"\x1b[27;6;118~"):
             img_paste = _try_paste_clipboard_image()
             if img_paste:
                 return img_paste
-            for clip_cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"]):
+            for clip_cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"], ["pbpaste"]):
                 try:
                     res = subprocess.run(clip_cmd, capture_output=True, text=True, timeout=1.0)
                     if res.returncode == 0 and res.stdout:
@@ -4310,7 +4652,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a file from the workspace with line numbers.",
+            "description": "Read a file from the workspace with line numbers (also loads and displays image files for visual inspection).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4319,6 +4661,47 @@ TOOL_DEFINITIONS = [
                     "end_line": {"type": "integer", "description": "1-based end line (optional)"},
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": (
+                "Load and visually inspect one or more images (.png, .jpg, .jpeg, .webp, .gif, .bmp, .tiff) "
+                "from a file path, a folder/directory, or an array of paths. When given a folder path, loads "
+                "images inside that folder so you can view them directly."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to an image file or a folder containing images (relative to workspace or absolute).",
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of image file paths (or folder paths) to view together.",
+                    },
+                    "pattern": {
+                        "type": "string",
+                        "description": "Optional filename glob filter when path is a folder (e.g. '*.png', 'screen_*'). Default '*'.",
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "When path is a folder, also scan subdirectories (default false).",
+                    },
+                    "max_images": {
+                        "type": "integer",
+                        "description": "Max images to load in one call from a folder (default 6, max 12).",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "0-based start offset when paginating a folder with many images (default 0).",
+                    },
+                },
             },
         },
     },
@@ -4891,6 +5274,8 @@ class LocalAICLI:
         self.session_id = datetime.now().strftime("session-%Y%m%d-%H%M%S")
         self.session_name = "default"
         self.pending_images: List[Dict[str, Any]] = []
+        self.pending_image_names: List[str] = []
+        self._pending_tool_images: List[Tuple[str, Dict[str, Any]]] = []
         self._auto_resolved_mode: str = "default"
         self._last_nav_hits: List[Tuple[int, int, str]] = []
         self._tab_scroll_offset: int = 0
@@ -5175,7 +5560,9 @@ class LocalAICLI:
         title = "untitled"
         for m in self.messages:
             if m.get("role") == "user":
-                title = m.get("content", "").strip().splitlines()[0][:50]
+                u_txt = _message_content_to_text(m.get("content")).strip()
+                if u_txt:
+                    title = u_txt.splitlines()[0][:50]
                 break
         if self.session_name and self.session_name != "default":
             title = self.session_name
@@ -5245,11 +5632,14 @@ class LocalAICLI:
         self._invalidate_prompt_screen()
         for m in self.messages:
             role = m.get("role")
-            content = (m.get("content") or "").strip()
+            content = _message_content_to_text(m.get("content")).strip()
             if role == "user" and content:
-                if self.chat_items:
-                    self.chat_items.append(self._rule())
-                self.chat_items.append(self._format_user_chat_item(content))
+                if content.startswith("[Attached ") and "loaded by tool:" in content:
+                    self.chat_items.append(f"[dim]{markup_escape(content.splitlines()[0][:120])}[/]")
+                else:
+                    if self.chat_items:
+                        self.chat_items.append(self._rule())
+                    self.chat_items.append(self._format_user_chat_item(content))
             elif role == "assistant" and content:
                 self.chat_items.append(f"[{self.colors['grad_start']}]{self.config.active_name}:[/]")
                 self.chat_items.append(self._markdown(content))
@@ -5326,9 +5716,9 @@ class LocalAICLI:
                     s_title = (data.get("title") or data.get("name") or f.stem).strip().replace("\n", " ")
                     msgs = data.get("messages", [])
                     user_msgs = [
-                        (m.get("content") or "").strip().replace("\n", " ")
+                        _message_content_to_text(m.get("content")).strip().replace("\n", " ")
                         for m in msgs
-                        if m.get("role") == "user" and (m.get("content") or "").strip()
+                        if m.get("role") == "user" and _message_content_to_text(m.get("content")).strip()
                     ]
                     turns = len(user_msgs) or len(msgs)
                     last_preview = user_msgs[-1] if user_msgs else "(empty session)"
@@ -7332,9 +7722,9 @@ class LocalAICLI:
         for m in self.messages:
             role = m.get("role")
             if role in ("user", "assistant") and m.get("content"):
-                lines.append(f"## {role.capitalize()}\n\n{m['content']}\n")
+                lines.append(f"## {role.capitalize()}\n\n{_message_content_to_text(m['content'])}\n")
             elif role == "tool" and m.get("content"):
-                lines.append(f"<details><summary>Tool Output</summary>\n\n```\n{str(m['content'])[:600]}\n```\n</details>\n")
+                lines.append(f"<details><summary>Tool Output</summary>\n\n```\n{_message_content_to_text(m['content'])[:600]}\n```\n</details>\n")
         out_path.write_text("\n".join(lines))
         self.chat_items.append(f"[{self.colors['ok']}]Exported session to {out_path}[/]")
 
@@ -7393,16 +7783,7 @@ class LocalAICLI:
 
     @staticmethod
     def estimate_convo_tokens(convo: List[Dict[str, Any]]) -> int:
-        total_chars = 0
-        for m in convo:
-            total_chars += len(str(m.get("content") or ""))
-            tcs = m.get("tool_calls")
-            if tcs:
-                try:
-                    total_chars += len(json.dumps(tcs))
-                except Exception:
-                    total_chars += len(str(tcs))
-        return max(0, (total_chars // 4) + (len(convo) * 4))
+        return max(0, sum(_estimate_message_tokens(m) for m in convo))
 
     def get_context_usage_info(self, convo: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         target = convo if convo is not None else self.messages
@@ -7482,7 +7863,7 @@ class LocalAICLI:
             self.chat_items.append("[dim]Nothing in this session yet to extract a skill from.[/]")
             return
         convo_snip = "\n".join(
-            f"{m.get('role')}: {str(m.get('content', ''))[:600]}"
+            f"{m.get('role')}: {_message_content_to_text(m.get('content'))[:600]}"
             for m in self.messages[-12:]
             if m.get("role") in ("user", "assistant") and m.get("content")
         )
@@ -7550,7 +7931,7 @@ class LocalAICLI:
 
         sys_msg = summarize_slice[0] if summarize_slice and summarize_slice[0].get("role") == "system" else None
         convo_text = "\n\n".join(
-            f"{m.get('role')}: {str(m.get('content', ''))[:1200]}"
+            f"{m.get('role')}: {_message_content_to_text(m.get('content'))[:1200]}"
             for m in summarize_slice
             if m.get("role") in ("user", "assistant") and m.get("content")
         )
@@ -8354,9 +8735,9 @@ class LocalAICLI:
             total_tok = ctx_info["used_tokens"]
             ctx_cap = ctx_info["num_ctx"]
             pct = ctx_info["pct_used"]
-            sys_tok = len(self.messages[0]["content"]) // 4 if self.messages and self.messages[0].get("role") == "system" else 0
-            chat_tok = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") in ("user", "assistant"))
-            tool_tok = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") == "tool")
+            sys_tok = _estimate_message_tokens(self.messages[0]) if self.messages and self.messages[0].get("role") == "system" else 0
+            chat_tok = sum(_estimate_message_tokens(m) for m in self.messages if m.get("role") in ("user", "assistant"))
+            tool_tok = sum(_estimate_message_tokens(m) for m in self.messages if m.get("role") == "tool")
             mem_chars = (len(GLOBAL_MEMORY_FILE.read_text()) if GLOBAL_MEMORY_FILE.exists() else 0) + (
                 len((Path.cwd() / "THULE.md").read_text()) if (Path.cwd() / "THULE.md").exists() else 0
             )
@@ -8743,17 +9124,46 @@ class LocalAICLI:
         if cmd in ("/changelog", "/changes"):
             self.show_changelog_modal()
             return True
-        if cmd == "/paste":
+        if cmd in ("/paste", "/image", "/img"):
+            p_arg = text[len(cmd):].strip()
+            if p_arg.lower() == "clear":
+                cleared = len(self.pending_images)
+                self.pending_images.clear()
+                self.pending_image_names.clear()
+                self.chat_items.append(f"[{self.colors['ok']}]Cleared {cleared} queued image(s).[/]")
+                return True
+            if p_arg:
+                raw_p = Path(p_arg.strip("'\"")).expanduser()
+                target = raw_p.resolve() if raw_p.is_absolute() else (Path.cwd() / raw_p).resolve()
+                if target.is_dir():
+                    imgs = sorted(p for p in target.iterdir() if _is_image_file(p))
+                    if not imgs:
+                        self.chat_items.append(f"[{self.colors['warn']}]No supported images found in {target}.[/]")
+                        return True
+                    added = 0
+                    for ip in imgs[:12]:
+                        if self._attach_image_file(ip, announce=False):
+                            added += 1
+                    extra = f" (showing first 12 of {len(imgs)})" if len(imgs) > 12 else ""
+                    self.chat_items.append(
+                        f"[{self.colors['ok']}]Attached {added} image(s) from {target.name}/{extra} ({len(self.pending_images)} queued for next prompt).[/]"
+                    )
+                    return True
+                if target.is_file():
+                    self._attach_image_file(target, source_label="image")
+                    return True
+                self.chat_items.append(f"[{self.colors['err']}]Image or folder not found: {p_arg}[/]")
+                return True
             pasted = _try_paste_clipboard_image()
             if pasted:
-                img_path = Path(pasted[6:].strip().lstrip("@"))
-                if img_path.is_file():
-                    b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
-                    mime = "image/jpeg" if img_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-                    self.pending_images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-                    self.chat_items.append(
-                        f"[{self.colors['ok']}]Attached screenshot {img_path.name} ({len(self.pending_images)} image(s) queued for next prompt).[/]"
-                    )
+                raw_payload = pasted[10:] if pasted.startswith("PASTE_IMG:") else pasted[6:]
+                paths = [Path(ln.strip().lstrip("@")) for ln in raw_payload.splitlines() if ln.strip()]
+                attached_any = False
+                for ip in paths:
+                    if ip.is_file() and self._attach_image_file(ip, source_label="clipboard"):
+                        attached_any = True
+                if not attached_any:
+                    self.chat_items.append(f"[{self.colors['warn']}]Clipboard image could not be loaded.[/]")
             else:
                 self.chat_items.append(f"[{self.colors['warn']}]No image found on clipboard.[/]")
             return True
@@ -8838,7 +9248,7 @@ class LocalAICLI:
             prompt_arg = text[len(cmd):].strip()
             if not prompt_arg:
                 prompt_arg = next(
-                    (str(m.get("content", "")).strip() for m in reversed(self.messages) if m.get("role") == "user" and m.get("content")),
+                    (_message_content_to_text(m.get("content"), include_image_placeholders=False).strip() for m in reversed(self.messages) if m.get("role") == "user" and m.get("content")),
                     "",
                 )
             if not prompt_arg:
@@ -9026,7 +9436,7 @@ class LocalAICLI:
         ("/memory", "View or add persistent global/project memory (/memory add|local)"),
         ("/permissions", "Manage tool approval policy (ask / auto-edit / yolo)"),
         ("/web", "Configure web search, privacy mode (SearXNG/proxy + gatekeeper) & API"),
-        ("/paste", "Paste screenshot/image from clipboard into next prompt"),
+        ("/paste", "Paste clipboard image or attach image/folder (/paste [path|clear])"),
         ("/sessions", "Manage sessions (browse, new, rename, fork, delete)"),
         ("/new", "Start a new clean session"),
         ("/undo", "Undo the last prompt & assistant response"),
@@ -9196,6 +9606,8 @@ class LocalAICLI:
         p_name = Path(p).name if p else ""
         if fn_name == "read_file":
             return f"Reading {p_name}..." if p_name else "Reading file..."
+        if fn_name == "view_image":
+            return f"Viewing {p_name}..." if p_name else "Viewing images..."
         if fn_name in ("edit_file", "fuzzy_edit_file"):
             return f"Editing {p_name}..." if p_name else "Editing file..."
         if fn_name == "write_file":
@@ -10090,13 +10502,17 @@ class LocalAICLI:
         if self.tasks:
             done_r = sum(1 for t in self.tasks if t.get("status") == "done")
             roadmap_seg = f"[dim] · roadmap:{done_r}/{len(self.tasks)}[/]"
+        img_seg = ""
+        if self.pending_images:
+            n_img = len(self.pending_images)
+            img_seg = f" [bold {self.colors['ok']}]· {n_img} image{'s' if n_img != 1 else ''} attached[/]"
         scroll_seg = f"[{self.colors['warn']}] · ↑{self.scroll_offset}L[/]" if (getattr(self.config, "sticky_topbar", False) and self.scroll_offset > 0) else ""
         if is_oc_style:
             em = self.config.execution_mode.lower()
             bar_c = self.colors["warn"] if em == "plan" else (self.colors["grad_end"] if em == "auto" else self.colors["accent"])
             think_s = f" · {self.config.thinking_level}" if self.config.thinking_level != "off" else ""
             meta_t = Text.from_markup(
-                f"[{bar_c}]┃[/] {mode_badge}  [bold]{self.config.model}[/] [dim]{self.config.provider}{think_s}[/]"
+                f"[{bar_c}]┃[/] {mode_badge}  [bold]{self.config.model}[/] [dim]{self.config.provider}{think_s}[/]{img_seg}"
             )
             meta_t.truncate(row_w, overflow="ellipsis")
             meta_line = self._render_single_line_ansi(meta_t, row_w)
@@ -10115,7 +10531,7 @@ class LocalAICLI:
             composer_suffix_rows = [meta_line, status_line]
         else:
             status_text = Text.from_markup(
-                f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}{scroll_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
+                f"{mode_badge}[dim] · {cwd_short}{git_seg} · [/]{ctx_badge}{roadmap_seg}{img_seg}{scroll_seg}[dim] · Shift+Tab mode · / commands · Esc interrupt[/]"
             )
             status_text.truncate(row_w, overflow="ellipsis")
             status_line = self._render_single_line_ansi(status_text, row_w)
@@ -10573,11 +10989,11 @@ class LocalAICLI:
                 buf = ""
                 cursor = 0
                 self.scroll_offset = 0
-                if not text:
+                if not text and not self.pending_images:
                     self.render_prompt_view(buf, cursor)
                     continue
 
-                if not self.prompt_history or self.prompt_history[-1] != text:
+                if text and (not self.prompt_history or self.prompt_history[-1] != text):
                     self.prompt_history.append(text)
                 hist_idx = len(self.prompt_history)
 
@@ -10596,7 +11012,14 @@ class LocalAICLI:
 
                 if self.chat_items:
                     self.chat_items.append(self._rule())
-                self.chat_items.append(self._format_user_chat_item(text))
+                queued_badge = ""
+                if self.pending_images:
+                    names_s = ", ".join(self.pending_image_names[:3])
+                    if len(self.pending_image_names) > 3:
+                        names_s += f" +{len(self.pending_image_names) - 3}"
+                    queued_badge = f" [{len(self.pending_images)} image(s): {names_s}]" if names_s else f" [{len(self.pending_images)} image(s)]"
+                display_prompt = (text + queued_badge).strip()
+                self.chat_items.append(self._format_user_chat_item(display_prompt))
                 self.render_prompt_view("", 0)
                 asyncio.run(self._run_prompt_interruptible(text))
                 self.save_session()
@@ -10614,17 +11037,23 @@ class LocalAICLI:
                 if cursor < len(buf):
                     buf = buf[:cursor] + buf[cursor + 1 :]
                     self._update_input(prev_buf, buf, cursor)
+            elif key.startswith("PASTE_IMG:"):
+                raw_paths = [Path(ln.strip()) for ln in key[10:].splitlines() if ln.strip()]
+                attached_any = False
+                for img_p in raw_paths:
+                    if self._attach_image_file(img_p, source_label="clipboard"):
+                        attached_any = True
+                if attached_any:
+                    self.render_prompt_view(buf, cursor)
+                continue
             elif key.startswith("PASTE:"):
                 clip_txt = key[6:].replace("\r\n", "\n").replace("\r", "\n")
-                if clip_txt.startswith("@") and any(clip_txt.strip().lower().endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
-                    img_p = Path(clip_txt.strip().lstrip("@"))
-                    if img_p.is_file():
-                        b64 = base64.b64encode(img_p.read_bytes()).decode("ascii")
-                        mime = "image/jpeg" if img_p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-                        self.pending_images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-                        self.chat_items.append(f"[{self.colors['ok']}]Pasted screenshot: {img_p.name} ({len(self.pending_images)} queued)[/]")
-                        self.render_prompt_view(buf, cursor)
-                        continue
+                pasted_imgs = _extract_image_paths_from_text(clip_txt)
+                if pasted_imgs:
+                    for img_p in pasted_imgs:
+                        self._attach_image_file(img_p, source_label="pasted")
+                    self.render_prompt_view(buf, cursor)
+                    continue
                 buf = buf[:cursor] + clip_txt + buf[cursor:]
                 cursor += len(clip_txt)
                 self._update_input(prev_buf, buf, cursor)
@@ -10686,10 +11115,11 @@ class LocalAICLI:
             f"Workspace root: {Path.cwd()}",
             (
                 "\n--- WORKSPACE & TOOL RULES ---\n"
-                "- You have direct access to workspace and web tools: `list_files`, `search_files`, `read_file`, "
+                "- You have direct access to workspace and web tools: `list_files`, `search_files`, `read_file`, `view_image`, "
                 f"`edit_file`, `write_file`, `run_shell_command`{web_tools_line}.\n"
                 "- Always invoke tools via structured tool/function calls — NEVER write bare tool names like `web_search some query` as plain text output.\n"
                 "- NEVER ask the user to paste or provide project files or code. Read files directly with `read_file`.\n"
+                "- To visually inspect an image file or images inside a folder/directory, call `view_image(path='...')` (or `read_file` on an image file). You can pass a folder path to `view_image` to view multiple images in that folder directly.\n"
                 "- Do not repeatedly call `list_files` on the same directory once you have the file list; "
                 "read the relevant files and deliver a concrete, thorough answer.\n"
                 "- You may invoke `run_shell_command` to run tests, linters, builds, or git commands; "
@@ -10781,15 +11211,35 @@ class LocalAICLI:
             parts.append("\nReasoning depth: HIGH — think thoroughly step-by-step, verify edge cases, and validate invariants before acting.")
         return "\n".join(parts)
 
+    def _attach_image_file(
+        self,
+        img_path: Path,
+        source_label: str = "image",
+        announce: bool = True,
+    ) -> bool:
+        block, meta, err = _load_image_for_vision(img_path)
+        if err or block is None:
+            if announce:
+                self.chat_items.append(f"[{self.colors['err']}]{markup_escape(err or 'Failed to attach image')}[/]")
+            return False
+        self.pending_images.append(block)
+        self.pending_image_names.append(img_path.name)
+        if announce:
+            dims = f"{meta['width']}x{meta['height']}, " if meta.get("width") and meta.get("height") else ""
+            kb = max(1, int(meta.get("bytes", 0) // 1024))
+            self.chat_items.append(
+                f"[{self.colors['ok']}]Attached {source_label}: {markup_escape(img_path.name)} "
+                f"({dims}{kb} KB) — {len(self.pending_images)} queued for next prompt[/]"
+            )
+        return True
+
     def resolve_mentions(self, text: str) -> tuple[str, List[str], List[Dict[str, Any]]]:
-        import base64
         available_skills = load_skills()
         found_skills: List[str] = []
         attached_files: List[str] = []
         attached_images: List[Dict[str, Any]] = []
-        img_exts = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
-        for raw_tok in re.findall(r"@([a-zA-Z0-9_./#-]+)", text):
+        for raw_tok in re.findall(r"@([~a-zA-Z0-9_./#-]+)", text):
             line_range = None
             token = raw_tok
             if "#" in raw_tok:
@@ -10803,17 +11253,20 @@ class LocalAICLI:
                 found_skills.append(token)
                 continue
             candidate = Path(token).expanduser().resolve() if token.startswith(("/", "~")) else (Path.cwd() / token).resolve()
-            if not candidate.is_file():
+            if not candidate.is_file() and not candidate.is_dir():
                 for hit in Path.cwd().rglob(f"*{Path(token).name}*"):
                     if hit.is_file() and ".git" not in hit.parts and "node_modules" not in hit.parts:
                         candidate = hit
                         token = str(hit.relative_to(Path.cwd()))
                         break
-            if candidate.is_file() and candidate.suffix.lower() in img_exts and candidate.stat().st_size < 10_000_000:
-                mime = img_exts[candidate.suffix.lower()]
-                b64 = base64.b64encode(candidate.read_bytes()).decode("ascii")
-                attached_images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-                self.chat_items.append(f"[dim]attached image @{candidate.name}[/]")
+            if candidate.is_file() and _is_image_file(candidate):
+                block, meta, err = _load_image_for_vision(candidate)
+                if block is not None:
+                    attached_images.append(block)
+                    dims = f" ({meta['width']}x{meta['height']})" if meta.get("width") else ""
+                    self.chat_items.append(f"[dim]attached image @{candidate.name}{dims}[/]")
+                elif err:
+                    self.chat_items.append(f"[{self.colors['warn']}]{markup_escape(err)}[/]")
                 continue
             if candidate.is_file() and candidate.stat().st_size < 180_000:
                 try:
@@ -11333,7 +11786,11 @@ class LocalAICLI:
                 for f in sorted(files):
                     if f.startswith("."):
                         continue
-                    rel_f = str(Path(root, f).relative_to(Path.cwd()))
+                    fp_full = Path(root, f)
+                    try:
+                        rel_f = str(fp_full.relative_to(Path.cwd()))
+                    except ValueError:
+                        rel_f = str(fp_full)
                     results.append(rel_f)
                     if len(results) >= 200:
                         break
@@ -11367,7 +11824,10 @@ class LocalAICLI:
                         continue
                     for lno, line in enumerate(fp.read_text(errors="replace").splitlines(), 1):
                         if rx.search(line):
-                            rel_f = str(fp.relative_to(Path.cwd()))
+                            try:
+                                rel_f = str(fp.relative_to(Path.cwd()))
+                            except ValueError:
+                                rel_f = str(fp)
                             matches.append(f"{rel_f}:{lno}: {line.strip()[:160]}")
                             if len(matches) >= 80:
                                 break
@@ -11506,6 +11966,128 @@ class LocalAICLI:
             status = "AUTO" if decision == "auto" else "APPROVED"
             append_history({"time": ts, "agent": agent_label, "status": status, "cmd": f"web_fetch [{route_lbl}] {url}", "out": tool_result[:500]})
             return tool_result
+        if fn_name == "view_image":
+            raw_paths: List[str] = []
+            single_p = str(args.get("path") or args.get("file_path") or args.get("directory") or args.get("folder") or "").strip()
+            if single_p:
+                raw_paths.append(single_p)
+            extra_p = args.get("paths")
+            if isinstance(extra_p, list):
+                for item in extra_p:
+                    s = str(item or "").strip()
+                    if s and s not in raw_paths:
+                        raw_paths.append(s)
+            if not raw_paths:
+                raw_paths.append(".")
+
+            glob_pat = str(args.get("pattern") or "*").strip() or "*"
+            recursive = bool(args.get("recursive", False))
+            try:
+                max_images = max(1, min(12, int(args.get("max_images") or 6)))
+            except Exception:
+                max_images = 6
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except Exception:
+                offset = 0
+
+            candidate_images: List[Path] = []
+            errors: List[str] = []
+            seen_resolved: set[Path] = set()
+
+            for rel in raw_paths:
+                fp, _allowed_ws = self._resolve_workspace_path(rel, "view image")
+                if not _allowed_ws:
+                    errors.append(f"Blocked: user denied access outside workspace ({rel}).")
+                    continue
+                if not fp.exists():
+                    errors.append(f"Path not found: {rel}")
+                    continue
+                if fp.is_dir():
+                    found_in_dir: List[Path] = []
+                    if recursive:
+                        for root, dirs, files in os.walk(fp):
+                            dirs[:] = [d for d in sorted(dirs) if d not in ignore_dirs and not d.startswith(".")]
+                            for fname in sorted(files):
+                                if fname.startswith("."):
+                                    continue
+                                if not fnmatch.fnmatch(fname.lower(), glob_pat.lower()):
+                                    continue
+                                child = Path(root, fname)
+                                if _is_image_file(child):
+                                    found_in_dir.append(child)
+                    else:
+                        for child in sorted(fp.iterdir(), key=lambda x: x.name.lower()):
+                            if child.name.startswith(".") or not child.is_file():
+                                continue
+                            if not fnmatch.fnmatch(child.name.lower(), glob_pat.lower()):
+                                continue
+                            if _is_image_file(child):
+                                found_in_dir.append(child)
+                    if not found_in_dir:
+                        errors.append(f"No supported images found in folder '{rel}' (pattern='{glob_pat}', recursive={recursive}).")
+                    for img_p in found_in_dir:
+                        rp = img_p.resolve()
+                        if rp not in seen_resolved:
+                            seen_resolved.add(rp)
+                            candidate_images.append(rp)
+                elif fp.is_file():
+                    if not _is_image_file(fp):
+                        errors.append(f"Not a supported image file: {rel}")
+                        continue
+                    rp = fp.resolve()
+                    if rp not in seen_resolved:
+                        seen_resolved.add(rp)
+                        candidate_images.append(rp)
+
+            total_found = len(candidate_images)
+            selected = candidate_images[offset : offset + max_images]
+            loaded_descs: List[str] = []
+            for img_p in selected:
+                block, meta, err = _load_image_for_vision(img_p)
+                if err or block is None:
+                    errors.append(err or f"Failed to load {img_p.name}")
+                    continue
+                try:
+                    disp = str(img_p.relative_to(Path.cwd().resolve()))
+                except ValueError:
+                    disp = str(img_p)
+                self._pending_tool_images.append((disp, block))
+                dims = f"{meta['width']}x{meta['height']}" if meta.get("width") and meta.get("height") else "unknown size"
+                kb = max(1, int(meta.get("bytes", 0) // 1024))
+                resized_note = ", resized" if meta.get("resized") else ""
+                loaded_descs.append(f"- {disp} ({dims}, {meta.get('mime', 'image')}, {kb} KB{resized_note})")
+
+            if not loaded_descs:
+                err_txt = "\n".join(errors) if errors else "No images could be loaded."
+                self.chat_items.append(f"[{self.colors['warn']}]view_image: {markup_escape(err_txt[:140])}[/]")
+                return err_txt
+
+            shown_names = ", ".join(p.name for p in selected[:4])
+            if len(selected) > 4:
+                shown_names += f" +{len(selected) - 4}"
+            self.chat_items.append(f"[dim]viewed {len(loaded_descs)} image(s): {markup_escape(shown_names)}[/]")
+
+            summary_lines = [
+                f"Loaded {len(loaded_descs)} image(s) for visual inspection (showing {offset + 1}-{offset + len(loaded_descs)} of {total_found}):",
+                *loaded_descs,
+            ]
+            if offset + len(loaded_descs) < total_found:
+                remaining_paths = []
+                for rp in candidate_images[offset + len(loaded_descs) : offset + len(loaded_descs) + 15]:
+                    try:
+                        remaining_paths.append(str(rp.relative_to(Path.cwd().resolve())))
+                    except ValueError:
+                        remaining_paths.append(str(rp))
+                summary_lines.append(
+                    f"Remaining images ({total_found - (offset + len(loaded_descs))} more; pass offset={offset + len(loaded_descs)} to inspect next batch): "
+                    + ", ".join(remaining_paths)
+                )
+            if errors:
+                summary_lines.append("Notes/Warnings:\n" + "\n".join(f"- {e}" for e in errors))
+            summary_lines.append("The image(s) are attached in the immediately following user message for you to view.")
+            return "\n".join(summary_lines)
+
         if fn_name == "read_file":
             rel = str(args.get("path") or args.get("file_path") or args.get("filename") or "").strip()
             if not rel:
@@ -11514,9 +12096,25 @@ class LocalAICLI:
             if not _allowed_ws:
                 return f"Blocked: user denied read outside workspace ({rel})."
             if fp.is_dir():
-                return f"Error: '{rel}' is a directory ({fp}). Use list_files to inspect directories or specify a file path."
+                return f"Error: '{rel}' is a directory ({fp}). Use list_files or view_image to inspect directories."
             if not fp.is_file():
                 return f"File not found: {rel}"
+            if _is_image_file(fp):
+                block, meta, err = _load_image_for_vision(fp)
+                if err or block is None:
+                    return f"Error loading image {rel}: {err}"
+                try:
+                    disp = str(fp.relative_to(Path.cwd().resolve()))
+                except ValueError:
+                    disp = str(fp)
+                self._pending_tool_images.append((disp, block))
+                dims = f"{meta['width']}x{meta['height']}" if meta.get("width") and meta.get("height") else "unknown size"
+                kb = max(1, int(meta.get("bytes", 0) // 1024))
+                self.chat_items.append(f"[dim]viewed image {markup_escape(rel)} ({dims})[/]")
+                return (
+                    f"Loaded image '{disp}' ({dims}, {meta.get('mime', 'image')}, {kb} KB). "
+                    "The image is attached in the immediately following user message for visual inspection."
+                )
             lines = fp.read_text(errors="replace").splitlines()
             start = max(1, int(args.get("start_line") or 1))
             end = min(len(lines), int(args.get("end_line") or min(len(lines), start + 499)))
@@ -11801,9 +12399,9 @@ class LocalAICLI:
         if fn_name == "get_context_usage":
             target_convo = self._active_convo if self._active_convo is not None else self.messages
             info = self.get_context_usage_info(target_convo)
-            sys_tok = len(str(target_convo[0].get("content") or "")) // 4 if target_convo and target_convo[0].get("role") == "system" else 0
-            chat_tok = sum(len(str(m.get("content") or "")) // 4 for m in target_convo if m.get("role") in ("user", "assistant"))
-            tool_tok = sum(len(str(m.get("content") or "")) // 4 for m in target_convo if m.get("role") == "tool")
+            sys_tok = _estimate_message_tokens(target_convo[0]) if target_convo and target_convo[0].get("role") == "system" else 0
+            chat_tok = sum(_estimate_message_tokens(m) for m in target_convo if m.get("role") in ("user", "assistant"))
+            tool_tok = sum(_estimate_message_tokens(m) for m in target_convo if m.get("role") == "tool")
             return json.dumps({
                 **info,
                 "breakdown_estimated": {
@@ -12019,6 +12617,7 @@ class LocalAICLI:
         if self.pending_images:
             attached_images.extend(self.pending_images)
             self.pending_images.clear()
+            self.pending_image_names.clear()
         agents, workflows = load_agents_and_workflows()
 
         if self.config.active_mode == "workflow":
@@ -12182,9 +12781,15 @@ class LocalAICLI:
                             b_ag = agents.get(b_ag_name) or agents.get("default") or AgentDef(
                                 name=b_ag_name, description="", system_prompt="You are a helpful local assistant."
                             )
+                            b_user_txt = f"{wf_ctx.accumulated_context}\n\n--- PARALLEL BRANCH {b_idx + 1} ('{b_ag.name}') ---\n{b_instr}"
+                            b_user_content: Any = (
+                                [{"type": "text", "text": b_user_txt}, *attached_images]
+                                if attached_images
+                                else b_user_txt
+                            )
                             b_msgs = [
                                 {"role": "system", "content": self.build_system_prompt(b_ag, inline_skills)},
-                                {"role": "user", "content": f"{wf_ctx.accumulated_context}\n\n--- PARALLEL BRANCH {b_idx + 1} ('{b_ag.name}') ---\n{b_instr}"},
+                                {"role": "user", "content": b_user_content},
                             ]
                             return await self.run_single_agent(b_ag, b_msgs, label=f"{b_ag.name}#{b_idx + 1}")
 
@@ -12262,9 +12867,14 @@ class LocalAICLI:
                             f"--- YOUR STEP ('{step_id}' as '{agent.name}') ---\n"
                             f"{rendered_instr}"
                         )
+                        step_user_content: Any = (
+                            [{"type": "text", "text": step_prompt}, *attached_images]
+                            if attached_images
+                            else step_prompt
+                        )
                         step_messages = [
                             {"role": "system", "content": self.build_system_prompt(agent, inline_skills)},
-                            {"role": "user", "content": step_prompt},
+                            {"role": "user", "content": step_user_content},
                         ]
                         step_output = await self.run_single_agent(agent, step_messages, label=agent.name)
                 except Exception as step_exc:
@@ -12364,8 +12974,9 @@ class LocalAICLI:
             else:
                 self.messages[0] = {"role": "system", "content": sys_prompt}
             if clean_text.strip() or attached_images:
+                eff_text = clean_text.strip() or "Please examine and describe the attached image(s)."
                 user_content: Any = (
-                    [{"type": "text", "text": clean_text}, *attached_images]
+                    [{"type": "text", "text": eff_text}, *attached_images]
                     if attached_images
                     else clean_text
                 )
@@ -12942,6 +13553,44 @@ class LocalAICLI:
             decayed.append(m)
         return decayed
 
+    @staticmethod
+    def _normalize_messages_for_vision(messages: List[Dict[str, Any]], provider: str = "") -> List[Dict[str, Any]]:
+        """Ensure multimodal messages conform strictly to OpenAI / Strata / Ollama /v1/chat/completions schema."""
+        normalized: List[Dict[str, Any]] = []
+        for m in messages:
+            mc = {k: v for k, v in m.items() if not str(k).startswith("_")}
+            content = mc.get("content")
+            if isinstance(content, list):
+                parts: List[Dict[str, Any]] = []
+                has_text = False
+                has_img = False
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        txt = str(blk or "")
+                        if txt:
+                            parts.append({"type": "text", "text": txt})
+                            has_text = True
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text":
+                        txt = str(blk.get("text") or "")
+                        if txt:
+                            parts.append({"type": "text", "text": txt})
+                            has_text = True
+                    elif btype == "image_url":
+                        raw_iu = blk.get("image_url")
+                        url = raw_iu.get("url", "") if isinstance(raw_iu, dict) else str(raw_iu or "")
+                        if url:
+                            parts.append({"type": "image_url", "image_url": {"url": url}})
+                            has_img = True
+                    else:
+                        parts.append(blk)
+                if has_img and not has_text:
+                    parts.insert(0, {"type": "text", "text": "Please examine the attached image(s)."})
+                mc["content"] = parts if parts else ""
+            normalized.append(mc)
+        return normalized
+
     async def run_single_agent(
         self, agent: AgentDef, convo: List[Dict[str, Any]], label: str
     ) -> str:
@@ -12995,6 +13644,7 @@ class LocalAICLI:
                             f"[Runtime Context Usage: {used_tok:,} / {ctx_cap:,} tokens ({pct_used}%) | {len(convo)} messages]"
                         )
                         req_messages[0] = sys_copy
+                    req_messages = self._normalize_messages_for_vision(req_messages, provider)
 
                     payload: Dict[str, Any] = {
                         "model": model_name,
@@ -13157,6 +13807,7 @@ class LocalAICLI:
                             return msg_t
 
                     self._pending_halt_result = None
+                    self._pending_tool_images = []
                     can_parallel = len(parsed_calls) > 1 and all(
                         (
                             fn_name in ("delegate_subagent", "read_file", "search_files", "list_files")
@@ -13185,6 +13836,26 @@ class LocalAICLI:
                             }
                         )
 
+                    if self._pending_tool_images and self._pending_halt_result is None:
+                        loaded_imgs = list(self._pending_tool_images)
+                        self._pending_tool_images.clear()
+                        img_labels = ", ".join(lbl for lbl, _ in loaded_imgs)
+                        convo.append(
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            f"[Attached {len(loaded_imgs)} image(s) loaded by tool: {img_labels}. "
+                                            "Inspect the image(s) visually and answer the user's request.]"
+                                        ),
+                                    },
+                                    *(img_blk for _, img_blk in loaded_imgs),
+                                ],
+                            }
+                        )
+
                     if self._pending_halt_result is not None:
                         halt_res = self._pending_halt_result
                         self._pending_halt_result = None
@@ -13207,6 +13878,18 @@ class LocalAICLI:
         except Exception as exc:
             err_msg = f"error ({label} @ {base_url}): {exc}"
             self.chat_items.append(f"[{self.colors['err']}]{markup_escape(err_msg)}[/]")
+            err_low = str(exc).lower()
+            has_img_in_convo = any(
+                isinstance(m.get("content"), list)
+                and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m.get("content", []))
+                for m in convo
+            )
+            if has_img_in_convo and any(k in err_low for k in ("image", "vision", "multimodal", "mmproj", "400", "422", "500")):
+                hint = (
+                    "Tip: Ensure the active model supports vision"
+                    + (" and Strata was started with vision enabled (--vision on / multimodal model)." if provider == "strata" else " (e.g. an Ollama vision model like qwen2.5vl, llama3.2-vision, llava, gemma3).")
+                )
+                self.chat_items.append(f"[{self.colors['warn']}]{markup_escape(hint)}[/]")
             return err_msg
         finally:
             self._active_convo = prev_active_convo
@@ -14545,9 +15228,9 @@ class LocalAICLI:
                 right_blocks.append(f"[bold]Window Usage:[/] [{self.colors['grad_start']}]{bar_str}[/]  [bold]{total_tok:,}[/] / {ctx_limit:,} tok ({pct}%)")
                 right_blocks.append(f"[bold]Prompt Tokens:[/] {self.prompt_tokens:,}    [bold]Completion Tokens:[/] {self.completion_tokens:,}")
                 right_blocks.append("")
-                sys_est = len(self.messages[0]["content"]) // 4 if self.messages and self.messages[0].get("role") == "system" else 0
-                tool_est = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") == "tool")
-                chat_est = sum(len(str(m.get("content", ""))) // 4 for m in self.messages if m.get("role") in ("user", "assistant"))
+                sys_est = _estimate_message_tokens(self.messages[0]) if self.messages and self.messages[0].get("role") == "system" else 0
+                tool_est = sum(_estimate_message_tokens(m) for m in self.messages if m.get("role") == "tool")
+                chat_est = sum(_estimate_message_tokens(m) for m in self.messages if m.get("role") in ("user", "assistant"))
                 for seg_name, est in (("System + Skills + AGENTS.md", sys_est), ("Conversation Turns", chat_est), ("Tool Read/Shell Outputs", tool_est)):
                     right_blocks.append(f"  [dim]●[/] {seg_name:<28} [bold]~{est:,} tok[/]")
                 right_blocks.append("")
@@ -14696,7 +15379,7 @@ class LocalAICLI:
                     d["_path"] = sf
                     if q_low:
                         hay = f"{d.get('id', '')} {d.get('title', '')} " + " ".join(
-                            str(m.get("content", "")) for m in d.get("messages", [])
+                            _message_content_to_text(m.get("content")) for m in d.get("messages", [])
                         )
                         if q_low not in hay.lower():
                             continue
@@ -14730,7 +15413,7 @@ class LocalAICLI:
                     for m in [x for x in msgs if x.get("role") in ("user", "assistant") and x.get("content")][:8]:
                         r_lbl = ">" if m["role"] == "user" else "AI"
                         r_col = self.colors["grad_start"] if m["role"] == "user" else self.colors["grad_end"]
-                        snippet = str(m["content"]).strip().splitlines()[0][:85]
+                        snippet = (_message_content_to_text(m["content"]).strip().splitlines() or [""])[0][:85]
                         right_blocks.append(f"[bold {r_col}]{r_lbl}[/] {snippet}")
             else:
                 if not audit_items:
@@ -14854,7 +15537,7 @@ class LocalAICLI:
                 lines = [f"# {sel_s.get('title', 'Thule Session')}\n"]
                 for m in sel_s.get("messages", []):
                     if m.get("role") in ("user", "assistant") and m.get("content"):
-                        lines.append(f"## {m['role'].capitalize()}\n\n{m['content']}\n")
+                        lines.append(f"## {m['role'].capitalize()}\n\n{_message_content_to_text(m['content'])}\n")
                 out_p.write_text("\n".join(lines))
                 status_msg = f"Exported to {out_p.name}"
             elif key == "ENTER" and mode == "sessions" and sessions_data:
@@ -14869,7 +15552,7 @@ class LocalAICLI:
                 self._invalidate_prompt_screen()
                 for m in self.messages:
                     role = m.get("role")
-                    content = (m.get("content") or "").strip()
+                    content = _message_content_to_text(m.get("content")).strip()
                     if role == "user" and content:
                         if self.chat_items:
                             self.chat_items.append(self._rule())

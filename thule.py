@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.1.9"
+__version__ = "1.2.0"
 
 import argparse
 import atexit
@@ -833,7 +833,7 @@ def _read_key_windows(timeout: Optional[float] = None) -> str:
 
     ctrl_map = {
         "\x01": "CTRL_A",
-        "\x02": "PGUP",
+        "\x02": "CTRL_B",
         "\x05": "CTRL_E",
         "\x06": "PGDN",
         "\x07": "CTRL_G",
@@ -861,6 +861,248 @@ def _read_key_windows(timeout: Optional[float] = None) -> str:
     return ch
 
 
+_POSIX_SEQ_MAP: Dict[str, str] = {
+    "\x1b[A": "UP",
+    "\x1b[B": "DOWN",
+    "\x1b[D": "LEFT",
+    "\x1b[C": "RIGHT",
+    "\x1bOA": "UP",
+    "\x1bOB": "DOWN",
+    "\x1bOD": "LEFT",
+    "\x1bOC": "RIGHT",
+    "\x1b[1;2A": "WHEEL_UP",
+    "\x1b[1;2B": "WHEEL_DOWN",
+    "\x1b[1;5A": "WHEEL_UP",
+    "\x1b[1;5B": "WHEEL_DOWN",
+    "\x1b[H": "HOME",
+    "\x1b[F": "END",
+    "\x1bOH": "HOME",
+    "\x1bOF": "END",
+    "\x1b[1~": "HOME",
+    "\x1b[4~": "END",
+    "\x1b[3~": "DEL",
+    "\x1b[5~": "PGUP",
+    "\x1b[6~": "PGDN",
+    "\x1b[Z": "SHIFT_TAB",
+    "\x1b\r": "SHIFT_ENTER",
+    "\x1b\n": "SHIFT_ENTER",
+    "\x1b[13;2u": "SHIFT_ENTER",
+    "\x1b[27;2;13~": "SHIFT_ENTER",
+    "\x1b[13;2~": "SHIFT_ENTER",
+    "\x1b[13;5u": "SHIFT_ENTER",
+}
+
+_POSIX_CTRL_MAP: Dict[int, str] = {
+    0x0D: "ENTER",
+    0x0A: "ENTER",
+    0x09: "TAB",
+    0x7F: "BACKSPACE",
+    0x08: "BACKSPACE",
+    0x01: "CTRL_A",
+    0x02: "CTRL_B",
+    0x05: "CTRL_E",
+    0x06: "PGDN",
+    0x07: "CTRL_G",
+    0x0B: "CTRL_K",
+    0x0F: "CTRL_O",
+    0x10: "CTRL_P",
+    0x12: "CTRL_R",
+    0x15: "CTRL_U",
+    0x17: "CTRL_W",
+    0x18: "CTRL_X",
+    0x19: "CTRL_Y",
+}
+
+_CTRL_V_CSI_SEQS = frozenset({
+    b"\x1b[118;5u",
+    b"\x1b[27;5;118~",
+    b"\x1b[118;6u",
+    b"\x1b[86;6u",
+    b"\x1b[27;6;86~",
+    b"\x1b[27;6;118~",
+})
+
+
+def _clipboard_paste_key() -> str:
+    img_paste = _try_paste_clipboard_image()
+    if img_paste:
+        return img_paste
+    for clip_cmd in (
+        ["wl-paste", "-n"],
+        ["xclip", "-o", "-selection", "clipboard"],
+        ["xsel", "-ob"],
+        ["pbpaste"],
+    ):
+        try:
+            res = subprocess.run(clip_cmd, capture_output=True, text=True, timeout=1.0)
+            if res.returncode == 0 and res.stdout:
+                return "PASTE:" + res.stdout
+        except Exception:
+            continue
+    return "CTRL_V"
+
+
+def _pop_key_from_buf(
+    buf: bytearray,
+    read_more_fn: Any = None,
+    raise_ctrl_c: bool = True,
+    handle_paste_clipboard: bool = True,
+) -> Optional[str]:
+    """Consume exactly one logical key/event from `buf`, preserving trailing bytes."""
+    if not buf:
+        return None
+
+    def _finish_bracketed_paste() -> str:
+        while b"\x1b[201~" not in buf:
+            if not read_more_fn or not read_more_fn(0.1):
+                break
+        end_idx = buf.find(b"\x1b[201~")
+        if end_idx != -1:
+            paste_bytes = bytes(buf[:end_idx])
+            del buf[: end_idx + 6]
+        else:
+            paste_bytes = bytes(buf)
+            buf.clear()
+        decoded = paste_bytes.decode("utf-8", errors="ignore")
+        if handle_paste_clipboard and not decoded.strip():
+            img_paste = _try_paste_clipboard_image()
+            if img_paste:
+                return img_paste
+        return "PASTE:" + decoded
+
+    b0 = buf[0]
+
+    # 1. Escape-prefixed sequences (paste, mouse, CSI, SS3, Alt+Enter, bare ESC)
+    if b0 == 0x1B:
+        if len(buf) == 1 and read_more_fn:
+            read_more_fn(0.025)
+        if len(buf) == 1:
+            del buf[:1]
+            return "ESC"
+
+        b1 = buf[1]
+        if b1 in (0x0D, 0x0A):
+            del buf[:2]
+            return "SHIFT_ENTER"
+
+        if b1 == ord("["):
+            if len(buf) == 2 and read_more_fn:
+                read_more_fn(0.025)
+            # X10 mouse: ESC [ M btn col row (6 bytes total)
+            if len(buf) >= 3 and buf[2] == ord("M"):
+                while len(buf) < 6 and read_more_fn:
+                    if not read_more_fn(0.02):
+                        break
+                if len(buf) >= 6:
+                    btn, raw_col, raw_row = buf[3], buf[4], buf[5]
+                    del buf[:6]
+                    if btn == 96:
+                        return "WHEEL_UP"
+                    if btn == 97:
+                        return "WHEEL_DOWN"
+                    if btn in (32, 33, 34):
+                        return f"MOUSE_CLICK:{btn - 32}:{max(1, raw_col - 32)}:{max(1, raw_row - 32)}"
+                    return ""
+                del buf[:3]
+                return ""
+
+            # Standard CSI: ESC [ <param/intermediate bytes> <final byte 0x40..0x7E>
+            idx = 2
+            while True:
+                while idx < len(buf) and not (0x40 <= buf[idx] <= 0x7E):
+                    idx += 1
+                    if idx > 32:
+                        break
+                if idx < len(buf) and 0x40 <= buf[idx] <= 0x7E:
+                    seq_b = bytes(buf[: idx + 1])
+                    del buf[: idx + 1]
+                    if seq_b == b"\x1b[200~":
+                        return _finish_bracketed_paste()
+                    if seq_b in _CTRL_V_CSI_SEQS:
+                        return _clipboard_paste_key() if handle_paste_clipboard else "CTRL_V"
+                    seq = seq_b.decode("ascii", errors="ignore")
+                    if seq.startswith("\x1b[<"):
+                        m_sgr = re.match(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$", seq)
+                        if m_sgr:
+                            b_code, col_s, row_s, phase = m_sgr.groups()
+                            if b_code == "64":
+                                return "WHEEL_UP"
+                            if b_code == "65":
+                                return "WHEEL_DOWN"
+                            if phase == "M" and b_code in ("0", "1", "2"):
+                                return f"MOUSE_CLICK:{b_code}:{col_s}:{row_s}"
+                        return ""
+                    if seq.startswith("\x1b[64;"):
+                        return "WHEEL_UP"
+                    if seq.startswith("\x1b[65;"):
+                        return "WHEEL_DOWN"
+                    return _POSIX_SEQ_MAP.get(seq, "")
+                if idx > 32 or not read_more_fn or not read_more_fn(0.025):
+                    del buf[: min(len(buf), 2)]
+                    return ""
+
+        if b1 == ord("O"):
+            if len(buf) < 3 and read_more_fn:
+                read_more_fn(0.02)
+            if len(buf) >= 3:
+                seq = bytes(buf[:3]).decode("ascii", errors="ignore")
+                del buf[:3]
+                return _POSIX_SEQ_MAP.get(seq, "")
+            del buf[:2]
+            return ""
+
+        # Bare ESC followed immediately by another key (preserve the following byte!)
+        del buf[:1]
+        return "ESC"
+
+    # 2. Single-byte ASCII / control characters
+    if b0 < 0x80:
+        del buf[:1]
+        if b0 == 0x03:
+            if raise_ctrl_c:
+                raise KeyboardInterrupt
+            return "CTRL_C"
+        if b0 == 0x16:
+            return _clipboard_paste_key() if handle_paste_clipboard else "CTRL_V"
+        if b0 in _POSIX_CTRL_MAP:
+            return _POSIX_CTRL_MAP[b0]
+        ch = chr(b0)
+        return ch if ch.isprintable() else ""
+
+    # 3. Multi-byte UTF-8 character
+    if 0xC0 <= b0 < 0xE0:
+        need = 2
+    elif 0xE0 <= b0 < 0xF0:
+        need = 3
+    elif 0xF0 <= b0 < 0xF8:
+        need = 4
+    else:
+        del buf[:1]
+        return ""
+    while len(buf) < need and read_more_fn:
+        if not read_more_fn(0.02):
+            break
+    chunk = bytes(buf[:need])
+    del buf[:need]
+    decoded_ch = chunk.decode("utf-8", errors="ignore")
+    return decoded_ch if len(decoded_ch) == 1 else ""
+
+
+def _has_pending_key_input() -> bool:
+    if _READ_KEY_PUSHBACK:
+        return True
+    if os.name == "nt":
+        try:
+            return bool(msvcrt.kbhit())
+        except Exception:
+            return False
+    try:
+        rlist, _, _ = select.select([sys.stdin.fileno()], [], [], 0.0)
+        return bool(rlist)
+    except Exception:
+        return False
+
+
 def read_key(timeout: Optional[float] = None) -> str:
     if os.name == "nt":
         return _read_key_windows(timeout)
@@ -870,160 +1112,57 @@ def read_key(timeout: Optional[float] = None) -> str:
     old = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        if _READ_KEY_PUSHBACK:
-            raw = bytes(_READ_KEY_PUSHBACK)
-            _READ_KEY_PUSHBACK.clear()
-        else:
+
+        def _read_more(wait_s: float) -> bool:
+            r, _, _ = select.select([fd], [], [], wait_s)
+            if not r:
+                return False
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                return False
+            _READ_KEY_PUSHBACK.extend(chunk)
+            return True
+
+        if not _READ_KEY_PUSHBACK:
             if _consume_terminal_resized():
                 return "RESIZE"
             if timeout is not None:
-                rlist, _, _ = select.select([fd], [], [], timeout)
-                if not rlist:
+                if not _read_more(timeout):
                     return "RESIZE" if _consume_terminal_resized() else ""
             else:
                 while True:
-                    rlist, _, _ = select.select([fd], [], [], 0.25)
-                    if rlist:
+                    if _read_more(0.25):
                         break
                     if _consume_terminal_resized():
                         return "RESIZE"
-            raw = os.read(fd, 64)
 
-        # === BEGIN BRACKETED PASTE BLOCK ===
-        if raw.startswith(b"\x1b[200~"):
-            pbuf = bytearray(raw[6:])
-            while b"\x1b[201~" not in pbuf:
-                rlist, _, _ = select.select([fd], [], [], 0.1)
-                if rlist:
-                    chunk = os.read(fd, 1024)
-                    if not chunk:
+        key = _pop_key_from_buf(
+            _READ_KEY_PUSHBACK,
+            read_more_fn=_read_more,
+            raise_ctrl_c=True,
+            handle_paste_clipboard=True,
+        )
+        if not key:
+            return ""
+
+        # Coalesce repeated scroll/arrow bursts without dropping any other queued keys
+        if key in ("UP", "DOWN", "WHEEL_UP", "WHEEL_DOWN"):
+            while _READ_KEY_PUSHBACK or select.select([fd], [], [], 0.0)[0]:
+                if not _READ_KEY_PUSHBACK:
+                    if not _read_more(0.0):
                         break
-                    pbuf.extend(chunk)
-                else:
-                    break
-            end_idx = pbuf.find(b"\x1b[201~")
-            if end_idx != -1:
-                paste_bytes = pbuf[:end_idx]
-                rest = pbuf[end_idx + 6:]
-                if rest:
-                    _READ_KEY_PUSHBACK.extend(rest)
-            else:
-                paste_bytes = pbuf
-            decoded = paste_bytes.decode("utf-8", errors="ignore")
-            if not decoded.strip():
-                img_paste = _try_paste_clipboard_image()
-                if img_paste:
-                    return img_paste
-            return "PASTE:" + decoded
-        # === END BRACKETED PASTE BLOCK ===
-
-        if raw in (b"\x16", b"\x1b[118;5u", b"\x1b[27;5;118~", b"\x1b[118;6u", b"\x1b[86;6u", b"\x1b[27;6;86~", b"\x1b[27;6;118~"):
-            img_paste = _try_paste_clipboard_image()
-            if img_paste:
-                return img_paste
-            for clip_cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"], ["xsel", "-ob"], ["pbpaste"]):
-                try:
-                    res = subprocess.run(clip_cmd, capture_output=True, text=True, timeout=1.0)
-                    if res.returncode == 0 and res.stdout:
-                        return "PASTE:" + res.stdout
-                except Exception:
+                snap = bytes(_READ_KEY_PUSHBACK)
+                nxt = _pop_key_from_buf(
+                    _READ_KEY_PUSHBACK,
+                    read_more_fn=None,
+                    raise_ctrl_c=False,
+                    handle_paste_clipboard=False,
+                )
+                if nxt == key:
                     continue
-            return "CTRL_V"
-        if not raw:
-            return ""
-        if raw == b"\x1b":
-            rlist, _, _ = select.select([fd], [], [], 0.03)
-            if rlist:
-                raw += os.read(fd, 64)
-        if raw.startswith(b"\x1b[M") and len(raw) >= 6:
-            btn = raw[3]
-            if btn == 96:
-                return "WHEEL_UP"
-            if btn == 97:
-                return "WHEEL_DOWN"
-            if btn in (32, 33, 34):
-                col = max(1, raw[4] - 32)
-                row = max(1, raw[5] - 32)
-                return f"MOUSE_CLICK:{btn - 32}:{col}:{row}"
-            return ""
-        seq = raw.decode("utf-8", errors="ignore")
-        if "\x1b[<64;" in seq or "\x1b[64;" in seq:
-            return "WHEEL_UP"
-        if "\x1b[<65;" in seq or "\x1b[65;" in seq:
-            return "WHEEL_DOWN"
-        m_sgr = re.search(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])", seq)
-        if m_sgr:
-            b_code, col_s, row_s, phase = m_sgr.groups()
-            if phase == "M" and b_code in ("0", "1", "2"):
-                return f"MOUSE_CLICK:{b_code}:{col_s}:{row_s}"
-            return ""
-        if seq.startswith("\x1b[<"):
-            return ""
-        seq_map = {
-            "\x1b": "ESC",
-            "\x1b[A": "UP",
-            "\x1b[B": "DOWN",
-            "\x1b[D": "LEFT",
-            "\x1b[C": "RIGHT",
-            "\x1bOA": "UP",
-            "\x1bOB": "DOWN",
-            "\x1bOD": "LEFT",
-            "\x1bOC": "RIGHT",
-            "\x1b[1;2A": "WHEEL_UP",
-            "\x1b[1;2B": "WHEEL_DOWN",
-            "\x1b[1;5A": "WHEEL_UP",
-            "\x1b[1;5B": "WHEEL_DOWN",
-            "\x1b[H": "HOME",
-            "\x1b[F": "END",
-            "\x1bOH": "HOME",
-            "\x1bOF": "END",
-            "\x1b[1~": "HOME",
-            "\x1b[4~": "END",
-            "\x1b[3~": "DEL",
-            "\x1b[5~": "PGUP",
-            "\x1b[6~": "PGDN",
-            "\x1b[Z": "SHIFT_TAB",
-            "\x1b\r": "SHIFT_ENTER",
-            "\x1b\n": "SHIFT_ENTER",
-            "\x1b[13;2u": "SHIFT_ENTER",
-            "\x1b[27;2;13~": "SHIFT_ENTER",
-            "\x1b[13;2~": "SHIFT_ENTER",
-            "\x1b[13;5u": "SHIFT_ENTER",
-            "\r": "ENTER",
-            "\n": "ENTER",
-            "\t": "TAB",
-            "\x7f": "BACKSPACE",
-            "\x08": "BACKSPACE",
-            "\x01": "CTRL_A",
-            "\x02": "PGUP",
-            "\x05": "CTRL_E",
-            "\x06": "PGDN",
-            "\x07": "CTRL_G",
-            "\x0b": "CTRL_K",
-            "\x0f": "CTRL_O",
-            "\x10": "CTRL_P",
-            "\x12": "CTRL_R",
-            "\x15": "CTRL_U",
-            "\x17": "CTRL_W",
-            "\x18": "CTRL_X",
-            "\x19": "CTRL_Y",
-        }
-        if seq == "\x03":
-            raise KeyboardInterrupt
-        if seq in seq_map:
-            mapped = seq_map[seq]
-            if mapped in ("UP", "DOWN", "WHEEL_UP", "WHEEL_DOWN"):
-                while select.select([fd], [], [], 0.0)[0]:
-                    peek = os.read(fd, 64)
-                    if not peek:
-                        break
-                    p_str = peek.decode("utf-8", errors="ignore")
-                    if p_str == seq or (mapped == "WHEEL_UP" and "\x1b[<64;" in p_str) or (mapped == "WHEEL_DOWN" and "\x1b[<65;" in p_str):
-                        continue
-                    _READ_KEY_PUSHBACK.extend(peek)
-                    break
-            return mapped
-        return seq if len(seq) == 1 else ""
+                _READ_KEY_PUSHBACK[:] = snap
+                break
+        return key
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -1371,7 +1510,20 @@ def copy_to_clipboard(text: str) -> tuple[bool, str]:
     return False, "no clipboard utility found (wl-copy / xclip / pbcopy)"
 
 
-def get_git_summary() -> str:
+_GIT_SUMMARY_CACHE: Tuple[str, float, str] = ("", 0.0, "")
+
+
+def invalidate_git_summary_cache() -> None:
+    global _GIT_SUMMARY_CACHE
+    _GIT_SUMMARY_CACHE = ("", 0.0, "")
+
+
+def get_git_summary(force: bool = False) -> str:
+    global _GIT_SUMMARY_CACHE
+    cwd_s = str(Path.cwd())
+    now = time.monotonic()
+    if not force and _GIT_SUMMARY_CACHE[0] == cwd_s and (now - _GIT_SUMMARY_CACHE[1]) < 2.5:
+        return _GIT_SUMMARY_CACHE[2]
     try:
         br = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -1380,6 +1532,7 @@ def get_git_summary() -> str:
             timeout=1.5,
         )
         if br.returncode != 0:
+            _GIT_SUMMARY_CACHE = (cwd_s, now, "")
             return ""
         branch = br.stdout.strip()
         st = subprocess.run(
@@ -1389,8 +1542,11 @@ def get_git_summary() -> str:
             timeout=1.5,
         )
         dirty = len([ln for ln in st.stdout.splitlines() if ln.strip()])
-        return f"git:{branch}*{dirty}" if dirty else f"git:{branch}"
+        res = f"git:{branch}*{dirty}" if dirty else f"git:{branch}"
+        _GIT_SUMMARY_CACHE = (cwd_s, now, res)
+        return res
     except Exception:
+        _GIT_SUMMARY_CACHE = (cwd_s, now, "")
         return ""
 
 
@@ -2099,22 +2255,24 @@ Defined as Markdown files in `~/.local_ai_cli/commands/<name>.md`, `./.thule/com
 The filename becomes the command trigger (e.g. audit.md -> /audit).
 Inside the Markdown file, use `$ARGUMENTS` to capture user arguments passed after the command.""",
 
-        "skills": """# Thule Skills & Claude SKILL.md Compatibility
-Skills provide modular guidelines and prompt instructions.
-Thule is reverse-compatible with Claude Code SKILL.md directories.
-Search paths:
-- ./.claude/skills/
-- ./skills/
-- ./.thule/Skills/ and ./.thule/skills/
-- ~/.claude/skills/
-- ~/.local_ai_cli/Skills/
+        "skills": """# Thule Skills (Claude Code & Antigravity Compatible)
+Skills provide modular domain instructions, scripts, and reference docs with progressive disclosure.
+Thule is 100% compatible with Claude Code and Antigravity SKILL.md packages.
+
+Search paths (highest priority first):
+- Project (walks up to git root): ./.agents/skills/, ./.agent/skills/, ./.claude/skills/, ./.thule/skills/, ./skills/
+- User / Global: Skills/, ~/.agents/skills/, ~/.claude/skills/, ~/.gemini/antigravity/skills/, ~/.gemini/config/skills/, ~/.gemini/antigravity-cli/skills/, ~/.local_ai_cli/skills/
+
 Format:
-- Claude format: `<folder>/<name>/SKILL.md` with YAML frontmatter (name, description) and optional scripts/, references/, examples/, resources/
-- Flat format: `<name>.md`
+- Directory package: <folder>/<name>/SKILL.md with YAML frontmatter (name, description, when_to_use, argument-hint, user-invocable, disable-model-invocation, allowed-tools, context: inline|fork, agent, model, effort, paths) and optional scripts/, references/, assets/
+- Flat format: <name>.md (also supports YAML frontmatter)
+
 Activation:
-- In-turn mention: `@<skill-name>` anywhere in prompt
-- Agent definition: `"skills": ["<skill-name>"]`
-- Global: toggle in AGENTS tab or config.json `"active_skills"`.""",
+- Automatic progressive disclosure: model sees all model-invocable skills in <skills> and calls get_skill(name, arguments) when relevant
+- Direct slash command: /<skill-name> [arguments] (substitutes $ARGUMENTS, $ARGUMENTS[N], $N, ${CLAUDE_SKILL_DIR}, ${THULE_SKILL_DIR})
+- In-turn mention: @<skill-name> anywhere in prompt (with @ autocomplete)
+- Path-scoped: frontmatter `paths: ["*.py", "src/**"]` auto-activates when matching files are referenced
+- Manage: /skills [list|info|enable|disable|toggle|create|reload] or AGENTS tab""",
     "configuration": """# Thule Configuration & Settings Reference
 Files:
 - `~/.local_ai_cli/config.json`: settings for provider, model, temperature, context, execution mode ('build'/'plan'), theme, etc.
@@ -4135,6 +4293,7 @@ class SkillDef:
     body: str
     path: Path
     base_dir: Optional[Path] = None
+    scope: str = "user"
     when_to_use: str = ""
     argument_hint: str = ""
     arguments_spec: List[Dict[str, Any]] = field(default_factory=list)
@@ -4144,16 +4303,19 @@ class SkillDef:
     context_mode: str = "inline"
     subagent_type: str = "reviewer"
     model_override: Optional[str] = None
+    effort_override: Optional[str] = None
     paths_glob: List[str] = field(default_factory=list)
     compatibility: str = ""
+    license: str = ""
     resources: List[str] = field(default_factory=list)
 
     @property
     def full_trigger_description(self) -> str:
+        desc = " ".join(self.description.split())
         if self.when_to_use:
             extra = " ".join(ln.strip("- ") for ln in self.when_to_use.splitlines() if ln.strip())
-            return f"{self.description} ({extra})"[:320]
-        return self.description[:240]
+            return f"{desc} ({extra})"[:480]
+        return desc[:420]
 
 
 def _parse_bool(val: Any, default: bool) -> bool:
@@ -4170,14 +4332,67 @@ def _parse_str_list(val: Any) -> List[str]:
     if isinstance(val, list):
         return [str(x).strip() for x in val if str(x).strip()]
     if isinstance(val, str):
-        return [x.strip() for x in val.split(",") if x.strip()]
+        s = val.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        return [x.strip().strip("\"'") for x in s.split(",") if x.strip().strip("\"'")]
     return []
+
+
+def _parse_frontmatter_fallback(fm_text: str) -> Dict[str, Any]:
+    """Zero-dependency YAML subset parser supporting multiline scalars (>-, |) and lists."""
+    meta: Dict[str, Any] = {}
+    lines = fm_text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or ":" not in raw:
+            i += 1
+            continue
+        k, v = raw.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if val in (">", ">-", ">+", "|", "|-", "|+"):
+            fold = val.startswith(">")
+            block_lines: List[str] = []
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if nxt and not nxt[0].isspace():
+                    break
+                block_lines.append(nxt.strip())
+                i += 1
+            meta[key] = (" ".join(ln for ln in block_lines if ln) if fold else "\n".join(block_lines)).strip()
+            continue
+        if val == "":
+            # Could be a block list (- item) or nested block
+            items: List[str] = []
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if nxt and not nxt[0].isspace():
+                    break
+                ns = nxt.strip()
+                if ns.startswith("- "):
+                    items.append(ns[2:].strip().strip("\"'"))
+                i += 1
+            meta[key] = items if items else ""
+            continue
+        if val.startswith("[") and val.endswith("]"):
+            meta[key] = _parse_str_list(val)
+        elif val.lower() in ("true", "false"):
+            meta[key] = val.lower() == "true"
+        else:
+            meta[key] = val.strip("\"'")
+        i += 1
+    return meta
 
 
 def parse_frontmatter(text: str) -> tuple[Dict[str, Any], str]:
     meta: Dict[str, Any] = {}
     body = text
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n(.*)$", text, flags=re.DOTALL)
+    m = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?(.*)$", text, flags=re.DOTALL)
     if m:
         fm_text, body = m.group(1), m.group(2)
         try:
@@ -4185,38 +4400,122 @@ def parse_frontmatter(text: str) -> tuple[Dict[str, Any], str]:
             parsed = yaml.safe_load(fm_text)
             if isinstance(parsed, dict):
                 meta = {str(k).lower(): v for k, v in parsed.items()}
+            else:
+                meta = _parse_frontmatter_fallback(fm_text)
         except Exception:
-            for line in fm_text.splitlines():
-                if ":" in line and not line.strip().startswith("#"):
-                    k, v = line.split(":", 1)
-                    meta[k.strip().lower()] = v.strip().strip("\"'")
+            meta = _parse_frontmatter_fallback(fm_text)
     return meta, body.strip()
 
 
-def load_skills() -> Dict[str, SkillDef]:
-    """Load Agent Skills (SKILL.md directories) and legacy flat .md skills."""
+def _skill_meta_get(meta: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for k in keys:
+        if k in meta and meta[k] is not None:
+            return meta[k]
+    return default
+
+
+def _build_skill_def(
+    slug: str,
+    meta: Dict[str, Any],
+    body: str,
+    skill_file: Path,
+    base_dir: Optional[Path],
+    scope: str,
+    res_files: List[str],
+) -> SkillDef:
+    first_line = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip()), slug)
+    desc = str(_skill_meta_get(meta, "description", default=first_line) or first_line).strip()
+    args_spec = meta.get("arguments") if isinstance(meta.get("arguments"), list) else []
+    model_val = _skill_meta_get(meta, "model")
+    effort_val = _skill_meta_get(meta, "effort", "thinking", "thinking_level")
+    return SkillDef(
+        name=slug,
+        description=desc,
+        body=body,
+        path=skill_file,
+        base_dir=base_dir,
+        scope=scope,
+        when_to_use=str(_skill_meta_get(meta, "when_to_use", "when-to-use", default="") or "").strip(),
+        argument_hint=str(_skill_meta_get(meta, "argument-hint", "argument_hint", default="") or "").strip(),
+        arguments_spec=[a for a in args_spec if isinstance(a, dict)],
+        user_invocable=_parse_bool(_skill_meta_get(meta, "user-invocable", "user_invocable"), True),
+        disable_model_invocation=_parse_bool(
+            _skill_meta_get(meta, "disable-model-invocation", "disable_model_invocation"), False
+        ),
+        allowed_tools=_parse_str_list(_skill_meta_get(meta, "allowed-tools", "allowed_tools")),
+        context_mode=str(_skill_meta_get(meta, "context", "context_mode", default="inline") or "inline").strip().lower(),
+        subagent_type=str(_skill_meta_get(meta, "agent", "subagent", default="reviewer") or "reviewer").strip(),
+        model_override=str(model_val).strip() if model_val else None,
+        effort_override=str(effort_val).strip().lower() if effort_val else None,
+        paths_glob=_parse_str_list(_skill_meta_get(meta, "paths", "paths_glob")),
+        compatibility=str(_skill_meta_get(meta, "compatibility", default="") or "").strip(),
+        license=str(_skill_meta_get(meta, "license", default="") or "").strip(),
+        resources=res_files,
+    )
+
+
+_SKILLS_CACHE: Tuple[str, float, Dict[str, SkillDef]] = ("", 0.0, {})
+
+
+def invalidate_skills_cache() -> None:
+    global _SKILLS_CACHE
+    _SKILLS_CACHE = ("", 0.0, {})
+
+
+def load_skills(force: bool = False) -> Dict[str, SkillDef]:
+    """Load Agent Skills (Claude Code & Antigravity SKILL.md directories + flat .md skills)."""
+    global _SKILLS_CACHE
+    cwd_resolved = Path.cwd().resolve()
+    cwd_s = str(cwd_resolved)
+    now = time.monotonic()
+    if not force and _SKILLS_CACHE[0] == cwd_s and (now - _SKILLS_CACHE[1]) < 2.0:
+        return _SKILLS_CACHE[2]
+
     skills: Dict[str, SkillDef] = {}
-    search_dirs: List[Path] = [
-        Path.cwd() / ".claude" / "skills",
-        Path.cwd() / ".thule" / "skills",
-        Path.cwd() / ".thule" / "Skills",
-        Path.cwd() / "skills",
+    search_entries: List[Tuple[Path, str]] = []
+
+    # 1. Project-level skills: walk from cwd up to git root (closest directory wins)
+    home_resolved = Path.home().resolve()
+    cur_d = cwd_resolved
+    while True:
+        for rel in (
+            (".agents", "skills"),
+            (".agent", "skills"),
+            (".claude", "skills"),
+            (".thule", "skills"),
+            (".thule", "Skills"),
+            ("skills",),
+        ):
+            search_entries.append((cur_d.joinpath(*rel), "project"))
+        if (cur_d / ".git").exists() or cur_d == home_resolved or cur_d.parent == cur_d:
+            break
+        cur_d = cur_d.parent
+
+    # 2. User / global skills (Thule, Claude Code, Antigravity, universal .agents)
+    for user_dir in (
         SKILLS_DIR,
+        Path.home() / ".agents" / "skills",
         Path.home() / ".claude" / "skills",
+        Path.home() / ".gemini" / "antigravity" / "skills",
+        Path.home() / ".gemini" / "config" / "skills",
+        Path.home() / ".gemini" / "antigravity-cli" / "skills",
         Path.home() / ".local_ai_cli" / "skills",
-    ]
+        Path.home() / ".local_ai_cli" / "Skills",
+    ):
+        search_entries.append((user_dir, "user"))
+
     seen_dirs = set()
-    valid_folders: List[Path] = []
-    for d in search_dirs:
+    valid_folders: List[Tuple[Path, str]] = []
+    for d, scope in search_entries:
         try:
             res = d.resolve()
             if res not in seen_dirs and d.exists() and d.is_dir():
                 seen_dirs.add(res)
-                valid_folders.append(d)
+                valid_folders.append((d, scope))
         except Exception:
             pass
 
-    for folder in valid_folders:
+    for folder, scope in valid_folders:
         try:
             for sub in sorted(folder.iterdir()):
                 if not sub.is_dir() or sub.name.startswith("."):
@@ -4228,7 +4527,7 @@ def load_skills() -> Dict[str, SkillDef]:
                 if not skill_file:
                     continue
                 try:
-                    raw_text = skill_file.read_text(errors="ignore").strip()
+                    raw_text = skill_file.read_text(encoding="utf-8", errors="ignore").strip()
                     meta, body = parse_frontmatter(raw_text)
                     raw_name = str(meta.get("name") or sub.name).strip().lower()
                     slug = re.sub(r"[^a-z0-9-]+", "-", raw_name).strip("-")
@@ -4238,53 +4537,25 @@ def load_skills() -> Dict[str, SkillDef]:
                     for p in sorted(sub.rglob("*")):
                         if p.is_file() and p != skill_file and not any(part.startswith(".") for part in p.relative_to(sub).parts):
                             res_files.append(str(p.relative_to(sub)))
-                    first_line = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip()), slug)
-                    desc = str(meta.get("description") or first_line).strip()
-                    args_spec = meta.get("arguments") if isinstance(meta.get("arguments"), list) else []
-                    skills[slug] = SkillDef(
-                        name=slug,
-                        description=desc,
-                        body=body,
-                        path=skill_file,
-                        base_dir=sub,
-                        when_to_use=str(meta.get("when_to_use") or "").strip(),
-                        argument_hint=str(meta.get("argument-hint") or "").strip(),
-                        arguments_spec=[a for a in args_spec if isinstance(a, dict)],
-                        user_invocable=_parse_bool(meta.get("user-invocable"), True),
-                        disable_model_invocation=_parse_bool(meta.get("disable-model-invocation"), False),
-                        allowed_tools=_parse_str_list(meta.get("allowed-tools")),
-                        context_mode=str(meta.get("context") or "inline").strip().lower(),
-                        subagent_type=str(meta.get("agent") or "reviewer").strip(),
-                        model_override=str(meta["model"]).strip() if meta.get("model") else None,
-                        paths_glob=_parse_str_list(meta.get("paths")),
-                        compatibility=str(meta.get("compatibility") or "").strip(),
-                        resources=res_files,
-                    )
+                    skills[slug] = _build_skill_def(slug, meta, body, skill_file, sub, scope, res_files)
                 except Exception:
                     pass
 
             for p in sorted(folder.glob("*.md")):
                 if p.is_file() and p.name.upper() not in ("SKILL.MD", "README.MD"):
                     try:
-                        raw_text = p.read_text(errors="ignore").strip()
+                        raw_text = p.read_text(encoding="utf-8", errors="ignore").strip()
                         meta, body = parse_frontmatter(raw_text)
                         slug = re.sub(r"[^a-z0-9-]+", "-", str(meta.get("name") or p.stem).lower()).strip("-")
                         if not slug or slug in skills:
                             continue
-                        first_line = next((ln.lstrip("# ").strip() for ln in body.splitlines() if ln.strip()), slug)
-                        skills[slug] = SkillDef(
-                            name=slug,
-                            description=str(meta.get("description") or first_line).strip(),
-                            body=body,
-                            path=p,
-                            user_invocable=_parse_bool(meta.get("user-invocable"), True),
-                            disable_model_invocation=_parse_bool(meta.get("disable-model-invocation"), False),
-                            allowed_tools=_parse_str_list(meta.get("allowed-tools")),
-                        )
+                        skills[slug] = _build_skill_def(slug, meta, body, p, None, scope, [])
                     except Exception:
                         pass
         except Exception:
             pass
+
+    _SKILLS_CACHE = (cwd_s, now, skills)
     return skills
 
 
@@ -4295,15 +4566,22 @@ def render_skill_body(sk: SkillDef, arg_str: str = "", session_id: str = "", all
     for var, val in (
         ("${CLAUDE_SKILL_DIR}", skill_dir),
         ("${THULE_SKILL_DIR}", skill_dir),
+        ("${SKILL_DIR}", skill_dir),
         ("${CLAUDE_PROJECT_DIR}", proj_dir),
         ("${THULE_PROJECT_DIR}", proj_dir),
         ("${CLAUDE_SESSION_ID}", session_id),
         ("${THULE_SESSION_ID}", session_id),
     ):
         text = text.replace(var, val)
-    tokens = shlex.split(arg_str) if arg_str else []
-    for idx, tok in enumerate(tokens):
-        text = text.replace(f"${idx}", tok)
+    try:
+        tokens = shlex.split(arg_str) if arg_str else []
+    except ValueError:
+        tokens = arg_str.split() if arg_str else []
+    # Replace $ARGUMENTS[N] and $N in descending index order so $1 does not clobber $10
+    for idx in range(len(tokens) - 1, -1, -1):
+        tok = tokens[idx]
+        text = text.replace(f"$ARGUMENTS[{idx}]", tok)
+        text = re.sub(rf"\${idx}(?!\d)", tok, text)
     for idx, spec in enumerate(sk.arguments_spec):
         aname = str(spec.get("name", "")).strip()
         if aname:
@@ -4311,7 +4589,7 @@ def render_skill_body(sk: SkillDef, arg_str: str = "", session_id: str = "", all
             text = re.sub(rf"\${re.escape(aname)}\b", val, text)
     if "$ARGUMENTS" in text:
         text = text.replace("$ARGUMENTS", arg_str)
-    elif arg_str:
+    elif arg_str and not any(f"${i}" in sk.body or f"$ARGUMENTS[{i}]" in sk.body for i in range(len(tokens))):
         text += f"\n\nUser Arguments: {arg_str}"
     if allow_shell:
         def _exec_inline(m: re.Match) -> str:
@@ -4322,14 +4600,37 @@ def render_skill_body(sk: SkillDef, arg_str: str = "", session_id: str = "", all
             except Exception as e:
                 return f"[command failed: {e}]"
         text = re.sub(r"```!\s*\n(.*?)\n```", _exec_inline, text, flags=re.DOTALL)
-        text = re.sub(r"(?m)(^|\s)!`([^`\n]+)`", lambda m: f"{m.group(1)}{_exec_inline(re.match(r'(.*)', m.group(2)))}", text)
+        text = re.sub(
+            r"(?m)(^|\s)!`([^`\n]+)`",
+            lambda m: f"{m.group(1)}{_exec_inline(re.match(r'(.*)', m.group(2)))}",
+            text,
+        )
     return text
 
 
 
 
 
-def load_agents_and_workflows() -> Tuple[Dict[str, AgentDef], Dict[str, WorkflowDef]]:
+_AGENTS_CACHE: Tuple[str, int, float, Dict[str, AgentDef], Dict[str, WorkflowDef]] = ("", -1, 0.0, {}, {})
+
+
+def invalidate_agents_cache() -> None:
+    global _AGENTS_CACHE
+    _AGENTS_CACHE = ("", -1, 0.0, {}, {})
+
+
+def load_agents_and_workflows(force: bool = False) -> Tuple[Dict[str, AgentDef], Dict[str, WorkflowDef]]:
+    global _AGENTS_CACHE
+    cwd_s = str(Path.cwd())
+    pw_cnt = len(PLUGIN_REGISTRY.workflows)
+    now = time.monotonic()
+    if (
+        not force
+        and _AGENTS_CACHE[0] == cwd_s
+        and _AGENTS_CACHE[1] == pw_cnt
+        and (now - _AGENTS_CACHE[2]) < 2.0
+    ):
+        return _AGENTS_CACHE[3], _AGENTS_CACHE[4]
     agents: Dict[str, AgentDef] = {}
     workflows: Dict[str, WorkflowDef] = {}
     for folder in (AGENTS_DIR, Path.cwd() / ".thule" / "Agents", Path.cwd() / "Agents"):
@@ -4360,6 +4661,7 @@ def load_agents_and_workflows() -> Tuple[Dict[str, AgentDef], Dict[str, Workflow
     for wf_name, wf_def in PLUGIN_REGISTRY.workflows.items():
         if wf_name not in workflows:
             workflows[wf_name] = wf_def
+    _AGENTS_CACHE = (cwd_s, pw_cnt, now, agents, workflows)
     return agents, workflows
 
 
@@ -4911,14 +5213,18 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "get_skill",
-            "description": "List available skills or load the full instructions of a specific skill from Skills/ whenever specialized domain rules or workflows are needed.",
+            "description": "Load the full instructions of an available Agent Skill (SKILL.md) whenever a skill in <skills> matches the current task, or list all available skills.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
                         "description": "Skill slug name to load (e.g. 'clean-code', 'shell-ops'), or empty/'list' to list all available skills.",
-                    }
+                    },
+                    "arguments": {
+                        "type": "string",
+                        "description": "Optional arguments string to substitute into $ARGUMENTS / $0 / $1 placeholders.",
+                    },
                 },
             },
         },
@@ -7904,6 +8210,7 @@ class LocalAICLI:
         out_dir.mkdir(parents=True, exist_ok=True)
         skill_file = out_dir / "SKILL.md"
         skill_file.write_text(md + "\n", encoding="utf-8")
+        invalidate_skills_cache()
         self.chat_items.append(f"[{self.colors['ok']}]Extracted reusable skill -> {skill_file}[/]")
 
     async def compact_session(
@@ -8147,6 +8454,7 @@ class LocalAICLI:
                 if not body.startswith("---"):
                     body = f"---\nname: {slug}\ndescription: {desc}\n---\n\n" + body
                 (skill_dir / "SKILL.md").write_text(body.strip() + "\n")
+                invalidate_skills_cache()
                 if slug not in self.config.active_skills:
                     self.config.active_skills.append(slug)
                     self.config.save()
@@ -9339,34 +9647,83 @@ class LocalAICLI:
                 self.render_prompt_view("", 0)
                 asyncio.run(self._run_prompt_interruptible(draft))
             return True
-        if cname == "skill":
+        if cname in ("skill", "skills"):
             parts_sk = text.split(None, 2)
             sub_sk = parts_sk[1].lower() if len(parts_sk) > 1 else "list"
-            arg_sk = parts_sk[2].strip() if len(parts_sk) > 2 else ""
+            arg_sk = parts_sk[2].strip().lstrip("@").lower() if len(parts_sk) > 2 else ""
+            if sub_sk == "reload":
+                invalidate_skills_cache()
+                smap = load_skills(force=True)
+                self.chat_items.append(f"[{self.colors['ok']}]Reloaded {len(smap)} Agent Skills.[/]")
+                return True
             smap = load_skills()
             if sub_sk == "create" and arg_sk:
-                slug = re.sub(r"[^a-z0-9-]+", "-", arg_sk.lower()).strip("-")
-                sdir = Path.cwd() / "skills" / slug
+                slug = re.sub(r"[^a-z0-9-]+", "-", arg_sk).strip("-")
+                sdir = Path.cwd() / ".agents" / "skills" / slug
                 (sdir / "references").mkdir(parents=True, exist_ok=True)
                 (sdir / "scripts").mkdir(parents=True, exist_ok=True)
                 sfile = sdir / "SKILL.md"
                 if not sfile.exists():
                     sfile.write_text(
-                        f"---\nname: {slug}\ndescription: Describe when Thule should use {slug}.\nargument-hint: \"[target]\"\n---\n\nInstructions for {slug}. Target: `$ARGUMENTS`\n",
+                        f"---\nname: {slug}\ndescription: Describe when the agent should use {slug}.\nargument-hint: \"[target]\"\n---\n\n# {slug}\n\nInstructions for {slug}. Target: `$ARGUMENTS`\n",
                         encoding="utf-8",
                     )
-                self.chat_items.append(f"[{self.colors['ok']}]Created Claude-compatible skill:[/] {sfile}")
+                invalidate_skills_cache()
+                self.chat_items.append(f"[{self.colors['ok']}]Created Claude/Antigravity skill:[/] {sfile}")
+                return True
+            if sub_sk in ("enable", "on") and arg_sk in smap:
+                if arg_sk not in self.config.active_skills:
+                    self.config.active_skills.append(arg_sk)
+                    self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Enabled skill:[/] @{arg_sk}")
+                return True
+            if sub_sk in ("disable", "off") and arg_sk:
+                if arg_sk in self.config.active_skills:
+                    self.config.active_skills.remove(arg_sk)
+                    self.config.save()
+                    self.chat_items.append(f"[{self.colors['ok']}]Disabled skill:[/] @{arg_sk}")
+                else:
+                    self.chat_items.append(f"[dim]Skill @{arg_sk} is not currently pinned active.[/]")
+                return True
+            if sub_sk == "toggle" and arg_sk in smap:
+                if arg_sk in self.config.active_skills:
+                    self.config.active_skills.remove(arg_sk)
+                    st_lbl = "disabled"
+                else:
+                    self.config.active_skills.append(arg_sk)
+                    st_lbl = "enabled"
+                self.config.save()
+                self.chat_items.append(f"[{self.colors['ok']}]Skill @{arg_sk} {st_lbl}.[/]")
                 return True
             if sub_sk == "info" and arg_sk in smap:
                 sk = smap[arg_sk]
+                flags = []
+                if not sk.user_invocable:
+                    flags.append("model-only")
+                if sk.disable_model_invocation:
+                    flags.append("manual-only")
+                if sk.context_mode == "fork":
+                    flags.append(f"fork:{sk.subagent_type}")
+                if sk.model_override:
+                    flags.append(f"model:{sk.model_override}")
+                if sk.effort_override:
+                    flags.append(f"effort:{sk.effort_override}")
+                if sk.paths_glob:
+                    flags.append(f"paths:{','.join(sk.paths_glob)}")
                 self.chat_items.append(
-                    f"[bold]{sk.name}[/] ({sk.path})\nDescription: {sk.description}\nContext: {sk.context_mode} | User-invocable: {sk.user_invocable} | Resources: {', '.join(sk.resources) or 'none'}"
+                    f"[bold]{sk.name}[/] [{sk.scope}] ({sk.path})\n"
+                    f"Description: {sk.description}\n"
+                    f"Flags: {', '.join(flags) or 'default (inline, user+model)'}\n"
+                    f"Allowed tools: {', '.join(sk.allowed_tools) or 'all'} | Resources: {', '.join(sk.resources) or 'none'}"
                 )
                 return True
-            lines_sk = [f"[bold]Loaded Agent Skills ({len(smap)}):[/]"]
-            for sk in sorted(smap.values(), key=lambda x: x.name):
+            lines_sk = [f"[bold]Loaded Agent Skills ({len(smap)}):[/] [dim](use /skill info|enable|disable|create|reload)[/]"]
+            for sk in sorted(smap.values(), key=lambda x: (0 if x.scope == "project" else 1, x.name)):
+                on_tag = f" [{self.colors['ok']}]ON[/]" if sk.name in self.config.active_skills else ""
+                scope_tag = f" [dim][{sk.scope}][/]"
                 res_tag = f" [dim](+{len(sk.resources)} files)[/]" if sk.resources else ""
-                lines_sk.append(f"  [bold]/{sk.name}[/]{res_tag} — {sk.description[:95]}")
+                inv_tag = " [dim](manual)[/]" if sk.disable_model_invocation else (" [dim](model-only)[/]" if not sk.user_invocable else "")
+                lines_sk.append(f"  [bold]/{sk.name}[/]{on_tag}{scope_tag}{inv_tag}{res_tag} — {sk.description[:95]}")
             self.chat_items.append("\n".join(lines_sk))
             return True
 
@@ -9375,28 +9732,43 @@ class LocalAICLI:
             sk = _smap[cname]
             arg_str = text[len(cmd):].strip()
             rendered = render_skill_body(sk, arg_str, session_id=self.session_id, allow_shell=self.config.auto_approve)
-            res_hint = f"\n\nSkill base directory: `{sk.base_dir}` (resources: {', '.join(sk.resources)})" if sk.resources else ""
+            base_hint = f"\n\nSkill base directory: `{sk.base_dir}`" if sk.base_dir else ""
+            res_hint = f" (resources: {', '.join(sk.resources[:25])})" if sk.resources else ""
+            tools_hint = f"\nAllowed tools for this skill: {', '.join(sk.allowed_tools)}" if sk.allowed_tools else ""
             if self.chat_items:
                 self.chat_items.append(self._rule())
             self.chat_items.append(f"[{self.colors['grad_start']}]>[/] /{cname} {arg_str}".strip())
             self.render_prompt_view("", 0)
-            prompt_payload = f"[Invoked Skill: @{sk.name}]\n{rendered}{res_hint}"
-            if sk.context_mode == "fork":
-                agents, _ = load_agents_and_workflows()
-                sub_ag = agents.get(sk.subagent_type) or agents.get("reviewer") or AgentDef(
-                    name=sk.subagent_type, description=sk.description, system_prompt="You are a focused subagent."
-                )
-                if sk.model_override:
-                    sub_ag = AgentDef(**{**asdict(sub_ag), "model": sk.model_override})
-                sub_convo = [
-                    {"role": "system", "content": self.build_system_prompt(sub_ag, [])},
-                    {"role": "user", "content": prompt_payload},
-                ]
-                res_out = asyncio.run(self.run_single_agent(sub_ag, sub_convo, label=f"skill:{sk.name}"))
-                self.messages.append({"role": "user", "content": f"/{cname} {arg_str}".strip()})
-                self.messages.append({"role": "assistant", "content": res_out})
-            else:
-                asyncio.run(self._run_prompt_interruptible(prompt_payload))
+            prompt_payload = f"[Invoked Skill: @{sk.name}]\n{rendered}{base_hint}{res_hint}{tools_hint}"
+            prev_think = self.config.thinking_level
+            prev_model = self.config.model
+            try:
+                if sk.effort_override and sk.effort_override in ("off", "low", "medium", "high"):
+                    self.config.thinking_level = sk.effort_override
+                if sk.context_mode == "fork":
+                    agents, _ = load_agents_and_workflows()
+                    sub_ag = agents.get(sk.subagent_type) or agents.get("reviewer") or AgentDef(
+                        name=sk.subagent_type, description=sk.description, system_prompt="You are a focused subagent."
+                    )
+                    if sk.model_override:
+                        sub_ag = AgentDef(**{**asdict(sub_ag), "model": sk.model_override})
+                    sys_fork = self.build_system_prompt(sub_ag, [])
+                    if sk.allowed_tools:
+                        sys_fork += f"\n\n--- SKILL TOOL RESTRICTION ---\nRestrict your tool usage to: {', '.join(sk.allowed_tools)}."
+                    sub_convo = [
+                        {"role": "system", "content": sys_fork},
+                        {"role": "user", "content": prompt_payload},
+                    ]
+                    res_out = asyncio.run(self.run_single_agent(sub_ag, sub_convo, label=f"skill:{sk.name}"))
+                    self.messages.append({"role": "user", "content": f"/{cname} {arg_str}".strip()})
+                    self.messages.append({"role": "assistant", "content": res_out})
+                else:
+                    if sk.model_override:
+                        self.config.model = sk.model_override
+                    asyncio.run(self._run_prompt_interruptible(prompt_payload))
+            finally:
+                self.config.thinking_level = prev_think
+                self.config.model = prev_model
             self.save_session()
             return True
 
@@ -9475,7 +9847,7 @@ class LocalAICLI:
             for s in sorted(load_skills().values(), key=lambda x: x.name)
             if s.user_invocable
         ]
-        custom = [(f"/{k}", v.splitlines()[0][:55]) for k, v in load_custom_commands().items()] + skill_cmds + plugin_cmds + [("/skill", "Manage Agent Skills (list, info, create)"), ("/plugins", "List and reload installed Python plugins")]
+        custom = [(f"/{k}", v.splitlines()[0][:55]) for k, v in load_custom_commands().items()] + skill_cmds + plugin_cmds + [("/skills", "Manage Agent Skills (list, info, enable, disable, create, reload)"), ("/skill", "Alias for /skills"), ("/plugins", "List and reload installed Python plugins")]
         seen = set()
         merged: List[tuple[str, str]] = []
         for item in extra + self.SLASH_COMMANDS + custom:
@@ -9494,10 +9866,23 @@ class LocalAICLI:
                 sub_opts = [
                     (f"{parts[0]} workflow", "Generate & activate a multi-step agent workflow"),
                     (f"{parts[0]} agent", "Generate & activate a specialized AI agent"),
+                    (f"{parts[0]} skill", "Generate & activate a Claude/Antigravity SKILL.md package"),
                     (f"{parts[0]} theme", "Generate & apply a hex/gradient TUI theme"),
                     (f"{parts[0]} plugin", "Generate & hot-load a Python tool/command plugin"),
                 ]
                 return [(cmd, desc) for cmd, desc in sub_opts if parts[1].lower() == "" or cmd.split(" ", 1)[1].startswith(sub_prefix)]
+            if len(parts) == 2 and parts[0].lower() in ("/skill", "/skills"):
+                sub_prefix = parts[1].lower()
+                sub_opts = [
+                    (f"{parts[0]} list", "List all discovered project & global skills"),
+                    (f"{parts[0]} info", "Show metadata, flags, and resources for a skill"),
+                    (f"{parts[0]} enable", "Pin a skill active globally"),
+                    (f"{parts[0]} disable", "Unpin an active skill"),
+                    (f"{parts[0]} toggle", "Toggle a skill's global active state"),
+                    (f"{parts[0]} create", "Scaffold a new SKILL.md package in .agents/skills/"),
+                    (f"{parts[0]} reload", "Rescan all skill directories immediately"),
+                ]
+                return [(cmd, desc) for cmd, desc in sub_opts if sub_prefix == "" or cmd.split(" ", 1)[1].startswith(sub_prefix)]
             if len(parts) == 2 and parts[0].lower() == "/web":
                 sub_prefix = parts[1].lower()
                 sub_opts = [
@@ -9523,18 +9908,38 @@ class LocalAICLI:
         if not m:
             return []
         frag = m.group(1).lower()
-        ignore = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build"}
         hits: List[str] = []
-        for root, dirs, files in os.walk(Path.cwd()):
-            dirs[:] = [d for d in sorted(dirs) if d not in ignore and not d.startswith(".")]
-            for f in sorted(files):
-                if f.startswith("."):
-                    continue
-                rel = str(Path(root, f).relative_to(Path.cwd()))
-                if not frag or frag in rel.lower():
+        # Include matching skills first so @<skill> autocompletes seamlessly
+        for s_name in sorted(load_skills().keys()):
+            if not frag or frag in s_name.lower():
+                hits.append(s_name)
+                if len(hits) >= 4:
+                    break
+        cwd_s = str(Path.cwd())
+        now = time.monotonic()
+        cache = getattr(self, "_workspace_files_cache", None)
+        if cache is None or cache[0] != cwd_s or (now - cache[1]) >= 3.0:
+            ignore = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build"}
+            all_files: List[str] = []
+            for root, dirs, files in os.walk(Path.cwd()):
+                dirs[:] = [d for d in sorted(dirs) if d not in ignore and not d.startswith(".")]
+                for f in sorted(files):
+                    if f.startswith("."):
+                        continue
+                    all_files.append(str(Path(root, f).relative_to(Path.cwd())))
+                    if len(all_files) >= 4000:
+                        break
+                if len(all_files) >= 4000:
+                    break
+            self._workspace_files_cache = (cwd_s, now, all_files)
+        else:
+            all_files = cache[2]
+        for rel in all_files:
+            if not frag or frag in rel.lower():
+                if rel not in hits:
                     hits.append(rel)
-                    if len(hits) >= 8:
-                        return hits
+                if len(hits) >= 8:
+                    return hits
         return hits
 
     def _slash_prediction(self, buf: str) -> str:
@@ -11032,11 +11437,13 @@ class LocalAICLI:
                 if cursor > 0:
                     buf = buf[: cursor - 1] + buf[cursor:]
                     cursor -= 1
-                    self._update_input(prev_buf, buf, cursor)
+                    if not _has_pending_key_input():
+                        self._update_input(prev_buf, buf, cursor)
             elif key == "DEL":
                 if cursor < len(buf):
                     buf = buf[:cursor] + buf[cursor + 1 :]
-                    self._update_input(prev_buf, buf, cursor)
+                    if not _has_pending_key_input():
+                        self._update_input(prev_buf, buf, cursor)
             elif key.startswith("PASTE_IMG:"):
                 raw_paths = [Path(ln.strip()) for ln in key[10:].splitlines() if ln.strip()]
                 attached_any = False
@@ -11056,11 +11463,13 @@ class LocalAICLI:
                     continue
                 buf = buf[:cursor] + clip_txt + buf[cursor:]
                 cursor += len(clip_txt)
-                self._update_input(prev_buf, buf, cursor)
+                if not _has_pending_key_input():
+                    self._update_input(prev_buf, buf, cursor)
             elif len(key) == 1 and key.isprintable():
                 buf = buf[:cursor] + key + buf[cursor:]
                 cursor += 1
-                self._update_input(prev_buf, buf, cursor)
+                if not _has_pending_key_input():
+                    self._update_input(prev_buf, buf, cursor)
 
     # --------------------------------------------------------------------------
     # 4. SYSTEM PROMPT & @FILE / @SKILL CONTEXT COMPOSITION
@@ -11185,18 +11594,38 @@ class LocalAICLI:
             for sname in combined_skill_names:
                 sk = all_skills[sname]
                 rendered_sk = render_skill_body(sk, session_id=self.session_id, allow_shell=self.config.auto_approve)
-                res_note = f"\nAvailable resources (via `get_skill_resource`): {', '.join(sk.resources)}" if sk.resources else ""
-                parts.append(f"\n[{sk.name}]\n{rendered_sk}{res_note}")
+                base_note = f"\nSkill base directory: {sk.base_dir}" if sk.base_dir else ""
+                res_note = (
+                    f"\nAvailable resources (via `get_skill_resource` or `read_file` relative to base dir): {', '.join(sk.resources[:30])}"
+                    if sk.resources
+                    else ""
+                )
+                tools_note = f"\nAllowed tools: {', '.join(sk.allowed_tools)}" if sk.allowed_tools else ""
+                parts.append(f"\n[{sk.name}] ({sk.path}){base_note}{tools_note}\n{rendered_sk}{res_note}")
         if self.config.auto_docs_skills:
             catalog = [
-                s for s in sorted(all_skills.values(), key=lambda x: x.name)
+                s for s in sorted(all_skills.values(), key=lambda x: (0 if x.scope == "project" else 1, x.name))
                 if not s.disable_model_invocation and s.name not in combined_skill_names
             ]
-            catalog_lines = "\n".join(f"  * {s.name}: {s.full_trigger_description}" for s in catalog) if catalog else "  * (no additional skills)"
+            # Progressive disclosure catalog (Claude Code / Antigravity style, ~16KB budget)
+            cat_entries: List[str] = []
+            cat_chars = 0
+            for s in catalog:
+                line = f"- {s.name} ({s.path}): {s.full_trigger_description}"
+                if cat_chars + len(line) > 16000 and cat_entries:
+                    cat_entries.append(f"- ... ({len(catalog) - len(cat_entries)} more skills; call `get_skill(name='list')` to inspect all)")
+                    break
+                cat_entries.append(line)
+                cat_chars += len(line) + 1
+            catalog_lines = "\n".join(cat_entries) if cat_entries else "- (no additional skills)"
             parts.append(
-                "\n--- ON-DEMAND DOCS & SKILLS (PROGRESSIVE DISCLOSURE) ---\n"
-                "When a user's request matches a skill below, call `get_skill(name='<slug>')` FIRST before acting:\n"
+                "\n<skills>\n"
+                "If a skill below seems relevant to the current task, you MUST load its full instructions via "
+                "`get_skill(name='<slug>')` (or read its SKILL.md directly with `read_file`) BEFORE proceeding. "
+                "Supporting files inside a skill folder can be read with `get_skill_resource(skill_name, resource_path)`.\n\n"
+                "Available skills:\n"
                 f"{catalog_lines}\n"
+                "</skills>\n"
                 "- Call `get_documentation(topic=...)` for Thule specs: agents, themes, workflows, plugins, hooks, commands, skills, configuration."
             )
         plugin_additions = PLUGIN_REGISTRY.get_prompt_additions(agent, inline_skills, self)
@@ -11284,14 +11713,18 @@ class LocalAICLI:
                 except Exception:
                     pass
 
-        if attached_files:
-            text = f"{text}\n\n" + "\n\n".join(attached_files)
+        # Path-scoped skill activation (Claude Code `paths:` frontmatter)
+        path_tokens = set(re.findall(r"@([a-zA-Z0-9_./-]+)", text))
+        path_tokens.update(re.findall(r"(?:^|[\s`'\"(])([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,8})(?:$|[\s`'\"),:;])", text))
+        if path_tokens:
             for s_slug, s_def in available_skills.items():
-                if s_def.paths_glob and s_slug not in found_skills:
-                    for raw_tok in re.findall(r"@([a-zA-Z0-9_./-]+)", text):
-                        if any(fnmatch.fnmatch(raw_tok, pat) for pat in s_def.paths_glob):
+                if s_def.paths_glob and not s_def.disable_model_invocation and s_slug not in found_skills:
+                    for p_tok in path_tokens:
+                        if any(fnmatch.fnmatch(p_tok, pat) or fnmatch.fnmatch(Path(p_tok).name, pat) for pat in s_def.paths_glob):
                             found_skills.append(s_slug)
                             break
+        if attached_files:
+            text = f"{text}\n\n" + "\n\n".join(attached_files)
         return text, found_skills, attached_images
 
     # --------------------------------------------------------------------------
@@ -12352,6 +12785,7 @@ class LocalAICLI:
             if not body.startswith("---"):
                 body = f"---\nname: {slug}\ndescription: {desc}\n---\n\n" + body
             (skill_dir / "SKILL.md").write_text(body.strip() + "\n")
+            invalidate_skills_cache()
             if slug not in self.config.active_skills:
                 self.config.active_skills.append(slug)
                 self.config.save()
@@ -12369,6 +12803,7 @@ class LocalAICLI:
                 type="agent",
             )
             (AGENTS_DIR / f"{slug}.json").write_text(json.dumps(asdict(new_ag), indent=2))
+            invalidate_agents_cache()
             self.config.active_mode = "agent"
             self.config.active_name = slug
             self.config.save()
@@ -12390,6 +12825,7 @@ class LocalAICLI:
             ]
             new_wf = WorkflowDef(name=slug, description=str(args.get("description", "")), steps=steps, type="workflow")
             (AGENTS_DIR / f"{slug}.json").write_text(json.dumps(asdict(new_wf), indent=2))
+            invalidate_agents_cache()
             self.config.active_mode = "workflow"
             self.config.active_name = slug
             self.config.save()
@@ -12439,11 +12875,15 @@ class LocalAICLI:
                 return "Blocked: On-demand docs & skills lookup is toggled OFF (/ref or Settings)."
             skills_map = load_skills()
             req_name = str(args.get("name", "")).strip().lstrip("@").lower()
+            req_args = str(args.get("arguments", "") or "").strip()
             if not req_name or req_name in ("list", "all", "*"):
                 invocable = [s for s in skills_map.values() if not s.disable_model_invocation]
                 if not invocable:
                     return "No model-invocable skills found."
-                listing = [f"- {s.name}: {s.full_trigger_description}" for s in sorted(invocable, key=lambda x: x.name)]
+                listing = [
+                    f"- {s.name} [{s.scope}] ({s.path}): {s.full_trigger_description}"
+                    for s in sorted(invocable, key=lambda x: (0 if x.scope == "project" else 1, x.name))
+                ]
                 self.chat_items.append(f"[dim]listed skills ({len(invocable)})[/]")
                 return "Available skills (call get_skill(name='<slug>') to activate):\n" + "\n".join(listing)
             sk = skills_map.get(req_name)
@@ -12453,16 +12893,18 @@ class LocalAICLI:
                     sk = skills_map[matches[0]]
             if not sk:
                 return f"Skill '{req_name}' not found. Available: {', '.join(sorted(skills_map.keys())) or 'none'}"
+            if sk.disable_model_invocation:
+                return f"Blocked: Skill '{sk.name}' has disable-model-invocation: true and can only be invoked explicitly by the user via /{sk.name}."
             self.chat_items.append(f"[dim]loaded skill: @{sk.name}[/]")
-            rendered = render_skill_body(sk, session_id=self.session_id, allow_shell=self.config.auto_approve)
-            out = [f"--- Skill: @{sk.name} ---"]
+            rendered = render_skill_body(sk, arg_str=req_args, session_id=self.session_id, allow_shell=self.config.auto_approve)
+            out = [f"--- Skill: @{sk.name} ({sk.path}) ---"]
             if sk.base_dir:
                 out.append(f"Base directory: {sk.base_dir}")
             if sk.allowed_tools:
-                out.append(f"Preferred tools: {', '.join(sk.allowed_tools)}")
+                out.append(f"Allowed tools: {', '.join(sk.allowed_tools)}")
             out.append("\n" + rendered)
             if sk.resources:
-                out.append("\n### Supplementary Skill Resources (call get_skill_resource to read)")
+                out.append("\n### Supplementary Skill Resources (call get_skill_resource or read_file relative to Base directory)")
                 out.extend(f"- {r}" for r in sk.resources[:30])
             return "\n".join(out)
 
@@ -13981,6 +14423,18 @@ class LocalAICLI:
                 if not r_pre:
                     break
                 os.read(fd, 256)
+            live_raw_buf = bytearray()
+
+            def _read_more_live(wait_s: float) -> bool:
+                r, _, _ = select.select([fd], [], [], wait_s)
+                if not r:
+                    return False
+                chunk = os.read(fd, 1024)
+                if not chunk:
+                    return False
+                live_raw_buf.extend(chunk)
+                return True
+
             while not cancel_event.is_set() and not target_task.done():
                 if self._pause_esc_watcher:
                     if not was_paused:
@@ -13992,17 +14446,24 @@ class LocalAICLI:
                     _set_raw_keep_opost()
                     was_paused = False
 
-                rlist, _, _ = select.select([fd], [], [], 0.04)
-                if rlist:
-                    raw = os.read(fd, 64)
-                    if raw == b"\x1b":
-                        r2, _, _ = select.select([fd], [], [], 0.025)
-                        if r2:
-                            raw += os.read(fd, 64)
-                    key = self._decode_raw_key(raw)
+                if not live_raw_buf:
+                    _read_more_live(0.04)
+                if live_raw_buf:
+                    key = _pop_key_from_buf(
+                        live_raw_buf,
+                        read_more_fn=_read_more_live,
+                        raise_ctrl_c=False,
+                        handle_paste_clipboard=False,
+                    )
                     if not key:
                         await asyncio.sleep(0.01)
                         continue
+                    if key == "CTRL_A":
+                        key = "HOME"
+                    elif key == "CTRL_E":
+                        key = "END"
+                    elif key.startswith("PASTE:"):
+                        key = key[6:].replace("\r\n", "\n").replace("\r", "\n")
 
                     if key == "CTRL_C" or (key == "ESC" and (time.monotonic() - watch_start) >= 0.15):
                         cancel_event.set()
@@ -14784,10 +15245,26 @@ class LocalAICLI:
                 is_on = sname in self.config.active_skills
                 right_blocks.append(
                     f"[bold {self.colors['grad_start']}]@{sname}[/]  "
-                    f"[{'bold ' + self.colors['ok'] if is_on else 'dim'}][{'GLOBAL ACTIVE' if is_on else 'AVAILABLE'}][/]"
+                    f"[{'bold ' + self.colors['ok'] if is_on else 'dim'}][{'GLOBAL ACTIVE' if is_on else 'AVAILABLE'}][/]  "
+                    f"[dim][{sk.scope}][/]"
                 )
                 right_blocks.append(f"[dim]{sk.description}[/]")
-                right_blocks.append(f"[dim]Path: {sk.path} | Context: {sk.context_mode} | Slash: /{sname}[/]")
+                meta_bits = [f"Path: {sk.path}", f"Context: {sk.context_mode}"]
+                if sk.user_invocable:
+                    meta_bits.append(f"Slash: /{sname}")
+                else:
+                    meta_bits.append("Model-only")
+                if sk.disable_model_invocation:
+                    meta_bits.append("Manual-only")
+                if sk.effort_override:
+                    meta_bits.append(f"Effort: {sk.effort_override}")
+                if sk.model_override:
+                    meta_bits.append(f"Model: {sk.model_override}")
+                right_blocks.append(f"[dim]{' | '.join(meta_bits)}[/]")
+                if sk.allowed_tools:
+                    right_blocks.append(f"[dim]Allowed tools: {', '.join(sk.allowed_tools)}[/]")
+                if sk.paths_glob:
+                    right_blocks.append(f"[dim]Paths: {', '.join(sk.paths_glob)}[/]")
                 if sk.resources:
                     right_blocks.append(f"[dim]Resources: {', '.join(sk.resources[:12])}[/]")
                 right_blocks.append(self._rule())
@@ -14975,6 +15452,7 @@ class LocalAICLI:
                         sys_prompt = "\n".join(res_lines).strip()
                         new_ag = AgentDef(name=a_name, description=f"Specialized {a_name} assistant", system_prompt=sys_prompt)
                         (AGENTS_DIR / f"{a_name}.json").write_text(json.dumps(asdict(new_ag), indent=2))
+                        invalidate_agents_cache()
                         self.config.active_mode = "agent"
                         self.config.active_name = a_name
                         self.config.save()
@@ -15020,6 +15498,7 @@ class LocalAICLI:
                         target_dir.mkdir(parents=True, exist_ok=True)
                         fm = f"---\nname: {s_name}\ndescription: {s_name} skill\n---\n\n"
                         (target_dir / "SKILL.md").write_text(fm + body + "\n")
+                        invalidate_skills_cache()
                         if s_name not in self.config.active_skills:
                             self.config.active_skills.append(s_name)
                             self.config.save()

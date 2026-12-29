@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thule Local AI CLI — minimalist terminal coding assistant & agent orchestrator."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 import argparse
 import atexit
@@ -1597,6 +1597,7 @@ class Config:
     provider: str = "ollama"
     base_url: str = "http://localhost:11434/v1"
     api_key: str = ""
+    openrouter_api_key: str = ""
     model: str = "qwen3:8b"
     temperature: float = 0.2
     num_ctx: int = 32768
@@ -5852,7 +5853,7 @@ class LocalAICLI:
         elif provider == "gemini":
             api_key = (self.config.api_key if self.config.provider == "gemini" else "") or os.environ.get("GEMINI_API_KEY", "")
         elif provider == "openrouter":
-            api_key = (self.config.api_key if self.config.provider == "openrouter" else "") or os.environ.get("OPENROUTER_API_KEY", "")
+            api_key = self._get_openrouter_api_key()
         elif provider == "openai":
             api_key = (self.config.api_key if self.config.provider == "openai" else "") or os.environ.get("OPENAI_API_KEY", "")
         else:
@@ -6416,80 +6417,123 @@ class LocalAICLI:
             pass
 
     @_with_alt_screen_overlay(enable_mouse=True)
-    def select_menu(self, title: str, options: List[str], header_fn=None, centered: bool = False) -> int:
+    def _get_openrouter_api_key(self) -> str:
+        return (
+            (self.config.openrouter_api_key or "").strip()
+            or (self.config.api_key.strip() if self.config.provider == "openrouter" else "")
+            or os.environ.get("OPENROUTER_API_KEY", "").strip()
+        )
+
+    def select_menu(
+        self,
+        title: str,
+        options: List[str],
+        header_fn=None,
+        centered: bool = False,
+        searchable: bool = False,
+    ) -> int:
         self._ensure_sane_tty()
         idx = 0
         scroll = 0
+        query = ""
         while True:
             self.clear()
             if header_fn:
                 header_fn()
 
+            if searchable and query:
+                ql = query.lower()
+                filtered: List[Tuple[int, str]] = [(i, o) for i, o in enumerate(options) if ql in o.lower()]
+            else:
+                filtered = list(enumerate(options))
+
+            if not filtered:
+                idx = 0
+                scroll = 0
+            else:
+                idx = max(0, min(idx, len(filtered) - 1))
+
             w = self.console.width
             h = max(14, self.console.height)
             # Reserve rows for pinned logo/header (~13-17 rows), title (2), scroll indicators (2), and bottom grey footer (2)
             header_rows = (12 if h < 30 else 16) if header_fn == self.render_startup_banner else (4 if header_fn else 1)
-            visible_rows = max(4, h - header_rows - 6)
+            extra_rows = 1 if searchable else 0
+            visible_rows = max(4, h - header_rows - 6 - extra_rows)
 
             if idx < scroll:
                 scroll = idx
             elif idx >= scroll + visible_rows:
                 scroll = idx - visible_rows + 1
 
-            window = options[scroll : scroll + visible_rows]
+            window = filtered[scroll : scroll + visible_rows]
             has_above = scroll > 0
-            has_below = (scroll + visible_rows) < len(options)
+            has_below = (scroll + visible_rows) < len(filtered)
+            hint_str = (
+                "[Type to filter · ↑/↓ or Scroll to move · Enter to select · Esc to clear/cancel]"
+                if searchable
+                else "[↑/↓ or Scroll to move · Enter to select · Esc to cancel]"
+            )
 
             if centered:
                 self.console.print(Align.center(Text(title, style="bold")))
+                if searchable:
+                    q_disp = f"Filter: {query}▌ ({len(filtered)}/{len(options)})" if query else f"Filter: (type to search {len(options)} items)"
+                    self.console.print(Align.center(Text(q_disp, style=self.colors["accent"] if query else "dim")))
                 if has_above:
                     self.console.print(Align.center(Text(f"↑ {scroll} more above", style="dim")))
                 else:
                     self.console.print()
                 block = Text()
-                max_opt_w = max(len(o) + 2 for o in options)
+                max_opt_w = max((len(o) + 2 for _, o in filtered), default=20)
                 start_col = max(0, (w - max_opt_w) // 2)
-                for off, opt in enumerate(window):
-                    real_i = scroll + off
-                    line_str = (f"> {opt}" if real_i == idx else f"  {opt}").ljust(max_opt_w)
-                    if real_i == idx:
-                        block.append_text(universal_gradient_text(line_str, self.colors, start_col, w, bold=True))
-                    else:
-                        block.append(line_str)
-                    if off < len(window) - 1:
-                        block.append("\n")
+                if not window:
+                    block.append("  (no matches)", style="dim")
+                else:
+                    for off, (_, opt) in enumerate(window):
+                        real_i = scroll + off
+                        line_str = (f"> {opt}" if real_i == idx else f"  {opt}").ljust(max_opt_w)
+                        if real_i == idx:
+                            block.append_text(universal_gradient_text(line_str, self.colors, start_col, w, bold=True))
+                        else:
+                            block.append(line_str)
+                        if off < len(window) - 1:
+                            block.append("\n")
                 self.console.print(Align.center(block))
                 if has_below:
-                    self.console.print(Align.center(Text(f"↓ {len(options) - (scroll + visible_rows)} more below", style="dim")))
+                    self.console.print(Align.center(Text(f"↓ {len(filtered) - (scroll + visible_rows)} more below", style="dim")))
                 else:
                     self.console.print()
-                footer_row = max(h - 1, header_rows + visible_rows + 3)
+                footer_row = max(h - 1, header_rows + visible_rows + 3 + extra_rows)
                 sys.stdout.write(f"\033[{footer_row};1H\033[K")
                 sys.stdout.flush()
                 self.console.print(
-                    Align.center(Text("[↑/↓ or Scroll to move · Enter to select · Esc to cancel]", style="dim")),
+                    Align.center(Text(hint_str, style="dim")),
                     end="",
                 )
             else:
                 self.console.print(f"{title}")
+                if searchable:
+                    q_disp = f"[{self.colors['accent']}]Filter: {query}▌[/] [dim]({len(filtered)}/{len(options)})[/]" if query else f"[dim]Filter: (type to search {len(options)} items)[/]"
+                    self.console.print(f"  {q_disp}")
                 if has_above:
                     self.console.print(f"[dim]  ↑ {scroll} more above[/]")
                 else:
                     self.console.print()
-                for off, opt in enumerate(window):
-                    real_i = scroll + off
-                    if real_i == idx:
-                        self.console.print(universal_gradient_text(f"> {opt}", self.colors, 0, w, bold=True))
-                    else:
-                        self.console.print(f"  {opt}")
+                if not window:
+                    self.console.print("  [dim](no matches)[/]")
+                else:
+                    for off, (_, opt) in enumerate(window):
+                        real_i = scroll + off
+                        if real_i == idx:
+                            self.console.print(universal_gradient_text(f"> {opt}", self.colors, 0, w, bold=True))
+                        else:
+                            self.console.print(f"  {opt}")
                 if has_below:
-                    self.console.print(f"[dim]  ↓ {len(options) - (scroll + visible_rows)} more below[/]")
-                footer_row = max(h - 1, header_rows + visible_rows + 3)
+                    self.console.print(f"[dim]  ↓ {len(filtered) - (scroll + visible_rows)} more below[/]")
+                footer_row = max(h - 1, header_rows + visible_rows + 3 + extra_rows)
                 sys.stdout.write(f"\033[{footer_row};1H\033[K")
                 sys.stdout.flush()
-                self.console.print("[dim][↑/↓ or Scroll to move · Enter to select · Esc to cancel][/]", end="")
-
-
+                self.console.print(f"[dim]{hint_str}[/]", end="")
 
             key = read_key()
             if key == "RESIZE":
@@ -6498,23 +6542,41 @@ class LocalAICLI:
                 parts_m = key.split(":")
                 if len(parts_m) == 4 and parts_m[1] == "0":
                     m_row = int(parts_m[3])
-                    list_top = header_rows + 3
+                    list_top = header_rows + 3 + extra_rows
                     clicked_off = m_row - list_top
                     if 0 <= clicked_off < len(window):
-                        return scroll + clicked_off
+                        return window[clicked_off][0]
                 continue
             if key in ("UP", "WHEEL_UP"):
-                idx = (idx - 1) % len(options)
+                if filtered:
+                    idx = (idx - 1) % len(filtered)
             elif key in ("DOWN", "WHEEL_DOWN"):
-                idx = (idx + 1) % len(options)
+                if filtered:
+                    idx = (idx + 1) % len(filtered)
             elif key == "PGUP":
                 idx = max(0, idx - visible_rows)
             elif key == "PGDN":
-                idx = min(len(options) - 1, idx + visible_rows)
+                if filtered:
+                    idx = min(len(filtered) - 1, idx + visible_rows)
             elif key == "ENTER":
-                return idx
+                if filtered:
+                    return filtered[idx][0]
             elif key == "ESC":
-                return -1
+                if searchable and query:
+                    query = ""
+                    idx = 0
+                    scroll = 0
+                else:
+                    return -1
+            elif searchable and key in ("BACKSPACE", "\x7f", "\x08"):
+                if query:
+                    query = query[:-1]
+                    idx = 0
+                    scroll = 0
+            elif searchable and len(key) == 1 and key.isprintable():
+                query += key
+                idx = 0
+                scroll = 0
 
     # --------------------------------------------------------------------------
     # 1. INTERACTIVE LANDING & ENDPOINT SETUP (LIVE PROBE + PROFILES + TEST)
@@ -6933,8 +6995,10 @@ class LocalAICLI:
                 env_var = pr.get("env_key", "")
                 env_val = os.environ.get(env_var, "") if env_var else ""
                 if pr["id"] in ("openrouter", "gemini", "openai"):
-                    init_key = self.config.api_key or env_val
+                    init_key = self._get_openrouter_api_key() if pr["id"] == "openrouter" else (self.config.api_key or env_val)
                     self.config.api_key = self._prompt_line_field("API Key", init_key, mask=True)
+                    if pr["id"] == "openrouter" and self.config.api_key:
+                        self.config.openrouter_api_key = self.config.api_key
                 else:
                     self.config.api_key = ""
 
@@ -6948,14 +7012,15 @@ class LocalAICLI:
                 self.select_session_menu(header_fn=self.render_startup_banner, centered=True)
 
                 if discovered:
-                    pick_opts = [f"{m}" for m in discovered[:20]] + ["+ Enter custom model name..."]
+                    pick_opts = [f"{m}" for m in discovered] + ["+ Enter custom model name..."]
                     m_idx = self.select_menu(
                         f"Discovered Models @ {self.config.base_url}:",
                         pick_opts,
                         header_fn=self.render_startup_banner,
                         centered=True,
+                        searchable=True,
                     )
-                    if 0 <= m_idx < len(discovered[:20]):
+                    if 0 <= m_idx < len(discovered):
                         self.config.model = discovered[m_idx]
                     else:
                         self.config.model = self._prompt_line_field("Model", pr["model"]) or pr["model"]
@@ -7636,6 +7701,11 @@ class LocalAICLI:
                 self.config.base_url = preset["url"].rstrip("/")
             if prov == "gemini" and os.environ.get("GEMINI_API_KEY"):
                 self.config.api_key = os.environ["GEMINI_API_KEY"]
+            elif prov == "openrouter":
+                or_key = self._get_openrouter_api_key()
+                if or_key:
+                    self.config.api_key = or_key
+                    self.config.openrouter_api_key = or_key
             elif prov in LOCAL_PROVIDERS:
                 self.config.api_key = ""
         else:
@@ -7713,6 +7783,29 @@ class LocalAICLI:
                 cur_tag = " (current)" if _is_cur(spec, gm) else ""
                 entries.append((spec, f"[gemini] {gm}{cur_tag}"))
 
+        # 5. OpenRouter API models
+        or_key = self._get_openrouter_api_key()
+        or_url = "https://openrouter.ai/api/v1"
+        or_mods: List[str] = []
+        if or_key:
+            _, fetched_or, _ = self._fetch_models_for(or_url, or_key)
+            or_mods = list(fetched_or)
+        for fallback_or in (
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "google/gemini-2.5-flash",
+            "deepseek/deepseek-r1",
+            "meta-llama/llama-4-maverick",
+        ):
+            if fallback_or not in or_mods:
+                or_mods.append(fallback_or)
+        for om in or_mods:
+            spec = f"openrouter:{om}"
+            if not any(sv == spec for sv, _ in entries):
+                cur_tag = " (current)" if _is_cur(spec, om) else ""
+                entries.append((spec, f"[openrouter] {om}{cur_tag}"))
+
         options: List[str] = []
         option_values: List[Optional[str]] = []
         if allow_inherit:
@@ -7725,7 +7818,7 @@ class LocalAICLI:
         options.append("+ Enter custom model name manually...")
         option_values.append(None)
 
-        sel_idx = self.select_menu(title, options, header_fn=self.render_header)
+        sel_idx = self.select_menu(title, options, header_fn=self.render_header, searchable=True)
         if sel_idx < 0:
             return None
         chosen = option_values[sel_idx]
@@ -7736,6 +7829,12 @@ class LocalAICLI:
             entered_key = self._prompt_line_field("GEMINI_API_KEY (optional, Esc to skip)", "", mask=True)
             if entered_key:
                 os.environ["GEMINI_API_KEY"] = entered_key
+        elif chosen.startswith("openrouter:") and not or_key:
+            entered_key = self._prompt_line_field("OPENROUTER_API_KEY (optional, Esc to skip)", "", mask=True)
+            if entered_key:
+                os.environ["OPENROUTER_API_KEY"] = entered_key
+                self.config.openrouter_api_key = entered_key
+                self.config.save()
         return chosen
 
     @_with_alt_screen_overlay(enable_mouse=True)
@@ -7782,11 +7881,36 @@ class LocalAICLI:
                 cur = " (current)" if (self.config.provider == "gemini" and self.config.model == gm) else ""
                 entries.append((f"gemini:{gm}", f"[gemini] {gm}{cur}"))
 
-        options = [lbl for _, lbl in entries] + ["+ Enter custom provider:model (e.g. ollama:qwen3:8b, strata:qwen3.8-flash-next, or gemini:gemini-2.5-pro)..."]
+        # 5. OpenRouter API models (discovered if OpenRouter API key is set, plus popular models)
+        or_key = self._get_openrouter_api_key()
+        or_url = "https://openrouter.ai/api/v1"
+        or_mods: List[str] = []
+        if or_key:
+            _, fetched_or, _ = self._fetch_models_for(or_url, or_key)
+            or_mods = list(fetched_or)
+        for fallback_or in (
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "google/gemini-2.5-flash",
+            "deepseek/deepseek-r1",
+            "meta-llama/llama-4-maverick",
+        ):
+            if fallback_or not in or_mods:
+                or_mods.append(fallback_or)
+        for om in or_mods:
+            if not any(spec == f"openrouter:{om}" for spec, _ in entries):
+                cur = " (current)" if (self.config.provider == "openrouter" and self.config.model == om) else ""
+                entries.append((f"openrouter:{om}", f"[openrouter] {om}{cur}"))
+
+        or_key_opt = "+ Set / Update OpenRouter API Key..."
+        custom_opt = "+ Enter custom provider:model (e.g. ollama:qwen3:8b, openrouter:anthropic/claude-sonnet-4, or gemini:gemini-2.5-pro)..."
+        options = [lbl for _, lbl in entries] + [or_key_opt, custom_opt]
         idx = self.select_menu(
             f"Select Active Model (current: {self.config.provider}:{self.config.model}):",
             options,
             header_fn=self.render_header,
+            searchable=True,
         )
         if idx < 0:
             return
@@ -7797,8 +7921,24 @@ class LocalAICLI:
                 if entered_key:
                     os.environ["GEMINI_API_KEY"] = entered_key
                     self.config.api_key = entered_key
+            elif spec.startswith("openrouter:") and not or_key:
+                entered_key = self._prompt_line_field("OPENROUTER_API_KEY", "", mask=True)
+                if entered_key:
+                    os.environ["OPENROUTER_API_KEY"] = entered_key
+                    self.config.openrouter_api_key = entered_key
+                    self.config.api_key = entered_key
             applied = self._apply_provider_model(spec)
             self.chat_items.append(f"[{self.colors['ok']}]Active model switched to [bold]{applied}[/][/]")
+        elif idx == len(entries):
+            entered_key = self._prompt_line_field("OPENROUTER_API_KEY", or_key, mask=True)
+            if entered_key is not None:
+                self.config.openrouter_api_key = entered_key.strip()
+                if entered_key.strip():
+                    os.environ["OPENROUTER_API_KEY"] = entered_key.strip()
+                if self.config.provider == "openrouter":
+                    self.config.api_key = entered_key.strip()
+                self.config.save()
+                self.switch_model_picker()
         else:
             val = self._prompt_line_field("Model (provider:model or model)", f"{self.config.provider}:{self.config.model}")
             if val:
@@ -16065,7 +16205,8 @@ class LocalAICLI:
                     {"key": "provider", "label": "Provider", "val": self.config.provider, "default": "ollama", "desc": "Inference backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
                     {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL."},
                     {"key": "model", "label": "Model", "val": self.config.model, "default": "qwen3:8b", "desc": "Default model identifier for chat & tool calls."},
-                    {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for cloud providers."},
+                    {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for active cloud provider."},
+                    {"key": "openrouter_api_key", "label": "OpenRouter API Key", "val": "***" if self._get_openrouter_api_key() else "(none)", "default": "(none)", "desc": "Saved OpenRouter API key (persists across provider switches; enables OpenRouter models in /models)."},
                     {"key": "temperature", "label": "Temperature", "val": str(self.config.temperature), "default": "0.2", "desc": "Sampling temperature (0.0 = deterministic, higher = creative)."},
                     {"key": "num_ctx", "label": "Context Window", "val": str(self.config.num_ctx), "default": "32768", "desc": "Context size in tokens (Space cycles presets, Enter edits)."},
                     {"key": "max_tokens", "label": "Max Output", "val": str(self.config.max_tokens), "default": "4096", "desc": "Maximum completion tokens per turn."},
@@ -16281,6 +16422,12 @@ class LocalAICLI:
                     self.config.provider = next_prov
                     if next_preset and (not self.config.base_url or (prev_preset and self.config.base_url.rstrip("/") == prev_preset["url"].rstrip("/"))):
                         self.config.base_url = next_preset["url"].rstrip("/")
+                    if next_prov == "openrouter":
+                        or_k = self._get_openrouter_api_key()
+                        if or_k:
+                            self.config.api_key = or_k
+                    elif next_prov in LOCAL_PROVIDERS:
+                        self.config.api_key = ""
                 elif k == "base_url":
                     val = self._prompt_line_field("Base URL", self.config.base_url)
                     if val:
@@ -16291,6 +16438,15 @@ class LocalAICLI:
                         self.config.model = val
                 elif k == "api_key":
                     self.config.api_key = self._prompt_line_field("API Key", self.config.api_key, mask=True)
+                    if self.config.provider == "openrouter" and self.config.api_key:
+                        self.config.openrouter_api_key = self.config.api_key
+                elif k == "openrouter_api_key":
+                    val = self._prompt_line_field("OpenRouter API Key", self._get_openrouter_api_key(), mask=True)
+                    self.config.openrouter_api_key = val.strip()
+                    if val.strip():
+                        os.environ["OPENROUTER_API_KEY"] = val.strip()
+                    if self.config.provider == "openrouter":
+                        self.config.api_key = val.strip()
                 elif k == "stream":
                     self.config.stream = not self.config.stream
                 elif k == "auto_approve":

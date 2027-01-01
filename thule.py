@@ -1353,7 +1353,7 @@ def sanitize_layout(raw: Any) -> Dict[str, Any]:
 
 TABS = ["prompt", "agents", "mcp", "advanced", "history", "settings"]
 
-KNOWN_PROVIDERS = ("ollama", "strata", "llamacpp", "lmstudio", "openrouter", "gemini", "openai")
+KNOWN_PROVIDERS = ("ollama", "strata", "llamacpp", "lmstudio", "openrouter", "trustedrouter", "gemini", "openai")
 LOCAL_PROVIDERS = ("ollama", "strata", "llamacpp", "lmstudio")
 
 PROVIDER_PRESETS: List[Dict[str, str]] = [
@@ -1396,6 +1396,14 @@ PROVIDER_PRESETS: List[Dict[str, str]] = [
         "model": "anthropic/claude-sonnet-4",
         "env_key": "OPENROUTER_API_KEY",
         "hint": "Unified cloud gateway (uses OPENROUTER_API_KEY)",
+    },
+    {
+        "id": "trustedrouter",
+        "label": "TrustedRouter API",
+        "url": "https://api.trustedrouter.com/v1",
+        "model": "trustedrouter/auto",
+        "env_key": "TRUSTEDROUTER_API_KEY",
+        "hint": "OpenAI-compat cloud router (uses TRUSTEDROUTER_API_KEY)",
     },
     {
         "id": "gemini",
@@ -1598,6 +1606,7 @@ class Config:
     base_url: str = "http://localhost:11434/v1"
     api_key: str = ""
     openrouter_api_key: str = ""
+    trustedrouter_api_key: str = ""
     model: str = "qwen3:8b"
     temperature: float = 0.2
     num_ctx: int = 32768
@@ -3008,6 +3017,8 @@ class PluginAPI:
                 env_k = preset.get("env_key", "") if preset else ""
                 if env_k and os.environ.get(env_k):
                     eff_key = os.environ[env_k]
+                elif spec_prov == "trustedrouter" and self._registry._cli is not None:
+                    eff_key = self._registry._cli._get_trustedrouter_api_key()
                 elif spec_prov == (ep["provider"] or "").lower():
                     eff_key = ep["api_key"]
                 elif spec_prov in LOCAL_PROVIDERS:
@@ -5854,6 +5865,8 @@ class LocalAICLI:
             api_key = (self.config.api_key if self.config.provider == "gemini" else "") or os.environ.get("GEMINI_API_KEY", "")
         elif provider == "openrouter":
             api_key = self._get_openrouter_api_key()
+        elif provider == "trustedrouter":
+            api_key = self._get_trustedrouter_api_key()
         elif provider == "openai":
             api_key = (self.config.api_key if self.config.provider == "openai" else "") or os.environ.get("OPENAI_API_KEY", "")
         else:
@@ -6422,6 +6435,13 @@ class LocalAICLI:
             (self.config.openrouter_api_key or "").strip()
             or (self.config.api_key.strip() if self.config.provider == "openrouter" else "")
             or os.environ.get("OPENROUTER_API_KEY", "").strip()
+        )
+
+    def _get_trustedrouter_api_key(self) -> str:
+        return (
+            (self.config.trustedrouter_api_key or "").strip()
+            or (self.config.api_key.strip() if self.config.provider == "trustedrouter" else "")
+            or os.environ.get("TRUSTEDROUTER_API_KEY", "").strip()
         )
 
     def select_menu(
@@ -6994,11 +7014,18 @@ class LocalAICLI:
 
                 env_var = pr.get("env_key", "")
                 env_val = os.environ.get(env_var, "") if env_var else ""
-                if pr["id"] in ("openrouter", "gemini", "openai"):
-                    init_key = self._get_openrouter_api_key() if pr["id"] == "openrouter" else (self.config.api_key or env_val)
+                if pr["id"] in ("openrouter", "trustedrouter", "gemini", "openai"):
+                    if pr["id"] == "openrouter":
+                        init_key = self._get_openrouter_api_key()
+                    elif pr["id"] == "trustedrouter":
+                        init_key = self._get_trustedrouter_api_key()
+                    else:
+                        init_key = self.config.api_key or env_val
                     self.config.api_key = self._prompt_line_field("API Key", init_key, mask=True)
                     if pr["id"] == "openrouter" and self.config.api_key:
                         self.config.openrouter_api_key = self.config.api_key
+                    elif pr["id"] == "trustedrouter" and self.config.api_key:
+                        self.config.trustedrouter_api_key = self.config.api_key
                 else:
                     self.config.api_key = ""
 
@@ -7706,6 +7733,11 @@ class LocalAICLI:
                 if or_key:
                     self.config.api_key = or_key
                     self.config.openrouter_api_key = or_key
+            elif prov == "trustedrouter":
+                tr_key = self._get_trustedrouter_api_key()
+                if tr_key:
+                    self.config.api_key = tr_key
+                    self.config.trustedrouter_api_key = tr_key
             elif prov in LOCAL_PROVIDERS:
                 self.config.api_key = ""
         else:
@@ -7806,6 +7838,21 @@ class LocalAICLI:
                 cur_tag = " (current)" if _is_cur(spec, om) else ""
                 entries.append((spec, f"[openrouter] {om}{cur_tag}"))
 
+        # 6. TrustedRouter API models
+        tr_key = self._get_trustedrouter_api_key()
+        tr_url = "https://api.trustedrouter.com/v1"
+        tr_mods: List[str] = []
+        if tr_key:
+            _, fetched_tr, _ = self._fetch_models_for(tr_url, tr_key)
+            tr_mods = list(fetched_tr)
+        if "trustedrouter/auto" not in tr_mods:
+            tr_mods.append("trustedrouter/auto")
+        for tm in tr_mods:
+            spec = f"trustedrouter:{tm}"
+            if not any(sv == spec for sv, _ in entries):
+                cur_tag = " (current)" if _is_cur(spec, tm) else ""
+                entries.append((spec, f"[trustedrouter] {tm}{cur_tag}"))
+
         options: List[str] = []
         option_values: List[Optional[str]] = []
         if allow_inherit:
@@ -7834,6 +7881,12 @@ class LocalAICLI:
             if entered_key:
                 os.environ["OPENROUTER_API_KEY"] = entered_key
                 self.config.openrouter_api_key = entered_key
+                self.config.save()
+        elif chosen.startswith("trustedrouter:") and not tr_key:
+            entered_key = self._prompt_line_field("TRUSTEDROUTER_API_KEY (optional, Esc to skip)", "", mask=True)
+            if entered_key:
+                os.environ["TRUSTEDROUTER_API_KEY"] = entered_key
+                self.config.trustedrouter_api_key = entered_key
                 self.config.save()
         return chosen
 
@@ -7903,9 +7956,24 @@ class LocalAICLI:
                 cur = " (current)" if (self.config.provider == "openrouter" and self.config.model == om) else ""
                 entries.append((f"openrouter:{om}", f"[openrouter] {om}{cur}"))
 
+        # 6. TrustedRouter API models (discovered if TrustedRouter API key is set, plus default router)
+        tr_key = self._get_trustedrouter_api_key()
+        tr_url = "https://api.trustedrouter.com/v1"
+        tr_mods: List[str] = []
+        if tr_key:
+            _, fetched_tr, _ = self._fetch_models_for(tr_url, tr_key)
+            tr_mods = list(fetched_tr)
+        if "trustedrouter/auto" not in tr_mods:
+            tr_mods.append("trustedrouter/auto")
+        for tm in tr_mods:
+            if not any(spec == f"trustedrouter:{tm}" for spec, _ in entries):
+                cur = " (current)" if (self.config.provider == "trustedrouter" and self.config.model == tm) else ""
+                entries.append((f"trustedrouter:{tm}", f"[trustedrouter] {tm}{cur}"))
+
         or_key_opt = "+ Set / Update OpenRouter API Key..."
-        custom_opt = "+ Enter custom provider:model (e.g. ollama:qwen3:8b, openrouter:anthropic/claude-sonnet-4, or gemini:gemini-2.5-pro)..."
-        options = [lbl for _, lbl in entries] + [or_key_opt, custom_opt]
+        tr_key_opt = "+ Set / Update TrustedRouter API Key..."
+        custom_opt = "+ Enter custom provider:model (e.g. ollama:qwen3:8b, openrouter:anthropic/claude-sonnet-4, trustedrouter:trustedrouter/auto, or gemini:gemini-2.5-pro)..."
+        options = [lbl for _, lbl in entries] + [or_key_opt, tr_key_opt, custom_opt]
         idx = self.select_menu(
             f"Select Active Model (current: {self.config.provider}:{self.config.model}):",
             options,
@@ -7927,6 +7995,12 @@ class LocalAICLI:
                     os.environ["OPENROUTER_API_KEY"] = entered_key
                     self.config.openrouter_api_key = entered_key
                     self.config.api_key = entered_key
+            elif spec.startswith("trustedrouter:") and not tr_key:
+                entered_key = self._prompt_line_field("TRUSTEDROUTER_API_KEY", "", mask=True)
+                if entered_key:
+                    os.environ["TRUSTEDROUTER_API_KEY"] = entered_key
+                    self.config.trustedrouter_api_key = entered_key
+                    self.config.api_key = entered_key
             applied = self._apply_provider_model(spec)
             self.chat_items.append(f"[{self.colors['ok']}]Active model switched to [bold]{applied}[/][/]")
         elif idx == len(entries):
@@ -7936,6 +8010,16 @@ class LocalAICLI:
                 if entered_key.strip():
                     os.environ["OPENROUTER_API_KEY"] = entered_key.strip()
                 if self.config.provider == "openrouter":
+                    self.config.api_key = entered_key.strip()
+                self.config.save()
+                self.switch_model_picker()
+        elif idx == len(entries) + 1:
+            entered_key = self._prompt_line_field("TRUSTEDROUTER_API_KEY", tr_key, mask=True)
+            if entered_key is not None:
+                self.config.trustedrouter_api_key = entered_key.strip()
+                if entered_key.strip():
+                    os.environ["TRUSTEDROUTER_API_KEY"] = entered_key.strip()
+                if self.config.provider == "trustedrouter":
                     self.config.api_key = entered_key.strip()
                 self.config.save()
                 self.switch_model_picker()
@@ -13602,6 +13686,8 @@ class LocalAICLI:
             env_k = preset["env_key"] if preset else ""
             if env_k and os.environ.get(env_k):
                 api_key = os.environ[env_k]
+            elif prov == "trustedrouter":
+                api_key = self._get_trustedrouter_api_key()
             elif prov == self.config.provider:
                 api_key = self.config.api_key
         model = (self.config.thought_summary_model or "").strip()
@@ -13610,6 +13696,7 @@ class LocalAICLI:
                 "gemini": "gemini-2.5-flash",
                 "openai": "gpt-4.1-mini",
                 "openrouter": "google/gemini-2.5-flash",
+                "trustedrouter": "trustedrouter/auto",
             }
             model = small_defaults.get(prov, self.config.model)
         return prov, base_url, api_key, model
@@ -14939,7 +15026,7 @@ class LocalAICLI:
                 "2. Ollama (local — e.g. deepseek-r1:7b, qwen2.5-coder:14b)",
                 "3. Strata (local MoE engine — http://127.0.0.1:8080/v1)",
                 "4. llama.cpp (local server — http://localhost:8080/v1)",
-                "5. API Endpoint (Gemini / OpenAI / OpenRouter / Custom)",
+                "5. API Endpoint (Gemini / OpenAI / OpenRouter / TrustedRouter / Custom)",
             ],
             header_fn=self.render_header,
         )
@@ -16202,11 +16289,12 @@ class LocalAICLI:
 
             categories: List[Tuple[str, List[Dict[str, Any]]]] = [
                 ("Model & Provider", [
-                    {"key": "provider", "label": "Provider", "val": self.config.provider, "default": "ollama", "desc": "Inference backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)."},
+                    {"key": "provider", "label": "Provider", "val": self.config.provider, "default": "ollama", "desc": "Inference backend adapter (ollama, strata, llamacpp, lmstudio, openrouter, trustedrouter, gemini, openai)."},
                     {"key": "base_url", "label": "Base URL", "val": self.config.base_url, "default": "http://localhost:11434/v1", "desc": "OpenAI-compatible /v1 endpoint URL."},
                     {"key": "model", "label": "Model", "val": self.config.model, "default": "qwen3:8b", "desc": "Default model identifier for chat & tool calls."},
                     {"key": "api_key", "label": "API Key", "val": "***" if self.config.api_key else "(none)", "default": "(none)", "desc": "Bearer token for active cloud provider."},
                     {"key": "openrouter_api_key", "label": "OpenRouter API Key", "val": "***" if self._get_openrouter_api_key() else "(none)", "default": "(none)", "desc": "Saved OpenRouter API key (persists across provider switches; enables OpenRouter models in /models)."},
+                    {"key": "trustedrouter_api_key", "label": "TrustedRouter API Key", "val": "***" if self._get_trustedrouter_api_key() else "(none)", "default": "(none)", "desc": "Saved TrustedRouter API key (persists across provider switches; enables TrustedRouter models in /models)."},
                     {"key": "temperature", "label": "Temperature", "val": str(self.config.temperature), "default": "0.2", "desc": "Sampling temperature (0.0 = deterministic, higher = creative)."},
                     {"key": "num_ctx", "label": "Context Window", "val": str(self.config.num_ctx), "default": "32768", "desc": "Context size in tokens (Space cycles presets, Enter edits)."},
                     {"key": "max_tokens", "label": "Max Output", "val": str(self.config.max_tokens), "default": "4096", "desc": "Maximum completion tokens per turn."},
@@ -16426,6 +16514,10 @@ class LocalAICLI:
                         or_k = self._get_openrouter_api_key()
                         if or_k:
                             self.config.api_key = or_k
+                    elif next_prov == "trustedrouter":
+                        tr_k = self._get_trustedrouter_api_key()
+                        if tr_k:
+                            self.config.api_key = tr_k
                     elif next_prov in LOCAL_PROVIDERS:
                         self.config.api_key = ""
                 elif k == "base_url":
@@ -16440,12 +16532,21 @@ class LocalAICLI:
                     self.config.api_key = self._prompt_line_field("API Key", self.config.api_key, mask=True)
                     if self.config.provider == "openrouter" and self.config.api_key:
                         self.config.openrouter_api_key = self.config.api_key
+                    elif self.config.provider == "trustedrouter" and self.config.api_key:
+                        self.config.trustedrouter_api_key = self.config.api_key
                 elif k == "openrouter_api_key":
                     val = self._prompt_line_field("OpenRouter API Key", self._get_openrouter_api_key(), mask=True)
                     self.config.openrouter_api_key = val.strip()
                     if val.strip():
                         os.environ["OPENROUTER_API_KEY"] = val.strip()
                     if self.config.provider == "openrouter":
+                        self.config.api_key = val.strip()
+                elif k == "trustedrouter_api_key":
+                    val = self._prompt_line_field("TrustedRouter API Key", self._get_trustedrouter_api_key(), mask=True)
+                    self.config.trustedrouter_api_key = val.strip()
+                    if val.strip():
+                        os.environ["TRUSTEDROUTER_API_KEY"] = val.strip()
+                    if self.config.provider == "trustedrouter":
                         self.config.api_key = val.strip()
                 elif k == "stream":
                     self.config.stream = not self.config.stream
@@ -17684,7 +17785,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--changelog", action="store_true", help="Print the Thule changelog and exit")
     p.add_argument("-p", "--prompt", help="Run a one-shot headless prompt without launching the TUI")
     p.add_argument("--doctor", action="store_true", help="Run environment, endpoint, and plugin diagnostics")
-    p.add_argument("--provider", help="Override provider (ollama, strata, llamacpp, lmstudio, openrouter, gemini, openai)")
+    p.add_argument("--provider", help="Override provider (ollama, strata, llamacpp, lmstudio, openrouter, trustedrouter, gemini, openai)")
     p.add_argument("--base-url", dest="base_url", help="Override OpenAI-compatible base URL")
     p.add_argument("--model", help="Override model identifier")
     p.add_argument("--agent", help="Activate a specific agent by name")
